@@ -7105,6 +7105,29 @@ export default function App() {
 
     // Menu state - Initialize true on desktop, false on mobile
     const [menuOpen, setMenuOpen] = useState(false);
+    // Mobile home screen uses a compact reporting-only dashboard instead of the
+    // full Business Overview + graphs. Driven by matchMedia so rotating/resizing
+    // the device switches layouts without a reload.
+    const [isMobileView, setIsMobileView] = useState(() => {
+        if (typeof window === 'undefined') return false;
+        return window.matchMedia ? window.matchMedia('(max-width: 767px)').matches : window.innerWidth < 768;
+    });
+    useEffect(() => {
+        if (typeof window === 'undefined' || !window.matchMedia) {
+            const onResize = () => setIsMobileView(window.innerWidth < 768);
+            window.addEventListener('resize', onResize);
+            return () => window.removeEventListener('resize', onResize);
+        }
+        const mq = window.matchMedia('(max-width: 767px)');
+        const onChange = (e) => setIsMobileView(!!e.matches);
+        setIsMobileView(mq.matches);
+        if (mq.addEventListener) mq.addEventListener('change', onChange);
+        else mq.addListener(onChange);
+        return () => {
+            if (mq.removeEventListener) mq.removeEventListener('change', onChange);
+            else mq.removeListener(onChange);
+        };
+    }, []);
     const [isSidebarOpen, setIsSidebarOpen] = useState(false); // ✅ NEW: Sidebar Toggle for Spreadsheet
     const [ledgerInitialState, setLedgerInitialState] = useState(null);
     const [savedLedgerFilter, setSavedLedgerFilter] = useState(null);
@@ -12900,6 +12923,130 @@ export default function App() {
                         </div>
                     )}
 
+                    {/* MOBILE HOME — reporting shortcuts only. The full Business Overview and
+                        mini graphs are desktop-only so the phone screen stays clean and fast. */}
+                    {isMobileView && (
+                        <div className="space-y-2.5">
+                            <div className="tally-menu-container overflow-hidden">
+                                <div className="tally-menu-header flex items-center justify-between gap-2">
+                                    <div className="flex min-w-0 flex-col items-start leading-none py-1">
+                                        {displayCompanyName && (
+                                            <span className="mb-1 max-w-full truncate text-[9px] font-black opacity-90">{displayCompanyName}</span>
+                                        )}
+                                        <h3 className="text-sm font-black tracking-wide">REPORTS</h3>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 rounded border border-white/20 bg-white/10 px-2 py-1">
+                                        <span className="text-[8px] font-black text-white/90">AS OF:</span>
+                                        <input
+                                            type="date"
+                                            className="cursor-pointer border-none bg-transparent p-0 text-[11px] font-black text-white outline-none [color-scheme:dark]"
+                                            value={dashboardDate}
+                                            onChange={e => setDashboardDate(e.target.value)}
+                                        />
+                                    </div>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-2.5 p-2.5">
+                                    {[
+                                        {
+                                            key: 'daybook',
+                                            label: 'Day Book',
+                                            hint: 'Today vouchers',
+                                            shortcut: 'D',
+                                            icon: BookOpen,
+                                            onClick: () => {
+                                                const day = dashboardDate || new Date().toLocaleDateString('en-CA');
+                                                setLedgerInitialState({ type: 'daybook', startDate: day, endDate: day });
+                                                setActiveModal('ledgers');
+                                            }
+                                        },
+                                        {
+                                            key: 'ledgers',
+                                            label: 'Ledgers',
+                                            hint: 'Search all ledgers',
+                                            shortcut: 'F4',
+                                            icon: Search,
+                                            onClick: () => setActiveModal('global_search')
+                                        },
+                                        {
+                                            key: 'items',
+                                            label: 'Items Ledger',
+                                            hint: 'Search all items',
+                                            shortcut: 'F1',
+                                            icon: Package,
+                                            onClick: () => setActiveModal('item_search')
+                                        },
+                                        {
+                                            key: 'purchase',
+                                            label: 'Purchase Register',
+                                            hint: 'Procurement & vendors',
+                                            shortcut: '',
+                                            icon: Box,
+                                            onClick: () => { setLedgerInitialState({ type: 'purchase' }); setActiveModal('ledgers'); }
+                                        },
+                                        {
+                                            key: 'sales',
+                                            label: 'Sales Register',
+                                            hint: 'Sales & customers',
+                                            shortcut: '',
+                                            icon: TrendingUp,
+                                            onClick: () => { setLedgerInitialState({ type: 'sales' }); setActiveModal('ledgers'); }
+                                        },
+                                        {
+                                            key: 'cashbank',
+                                            label: 'Cash / Bank',
+                                            hint: 'Cash & bank register',
+                                            shortcut: '',
+                                            icon: Wallet,
+                                            onClick: () => setActiveModal('cashier_register')
+                                        },
+                                        {
+                                            key: 'stock_summary',
+                                            label: 'Stock Summary',
+                                            hint: 'Inventory & valuation',
+                                            shortcut: 'S',
+                                            icon: Layers,
+                                            onClick: () => setActiveModal('stock_inventory')
+                                        }
+                                    ].map((action) => {
+                                        const Icon = action.icon;
+                                        return (
+                                            <button
+                                                key={action.key}
+                                                type="button"
+                                                onClick={action.onClick}
+                                                className="relative flex min-h-[96px] flex-col items-start gap-2 rounded-xl border border-blue-200 bg-white p-3 text-left shadow-sm transition-transform active:scale-[0.97]"
+                                            >
+                                                {action.shortcut && (
+                                                    <span className="absolute right-2 top-2 rounded bg-[#e8f2fb] px-1.5 py-0.5 text-[8px] font-black text-[#005994]">
+                                                        {action.shortcut}
+                                                    </span>
+                                                )}
+                                                <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#e8f2fb] text-[#005994]">
+                                                    <Icon size={22} />
+                                                </span>
+                                                <span className="flex flex-col gap-0.5">
+                                                    <span className="text-[12px] font-black uppercase leading-tight tracking-tight text-[#1e3264]">{action.label}</span>
+                                                    <span className="text-[9px] font-semibold leading-snug text-slate-500">{action.hint}</span>
+                                                </span>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+
+                            <button
+                                type="button"
+                                onClick={() => { setActiveModal('registers_dashboard'); setMenuOpen(false); }}
+                                className="flex w-full items-center justify-between rounded-xl border border-[#005994]/30 bg-[#005994] px-4 py-3 text-white shadow-sm transition-transform active:scale-[0.98]"
+                            >
+                                <span className="text-[11px] font-black uppercase tracking-widest">All Registers</span>
+                                <ArrowRight size={16} />
+                            </button>
+                        </div>
+                    )}
+
+                    {!isMobileView && (<>
                     {/* ✅ DASHBOARD LIST WITH DATE PICKER */}
                     {/* ✅ TALLY STYLE DASHBOARD LIST WITH DATE PICKER */}
                     <div className="tally-menu-container mb-6 overflow-hidden">
@@ -13161,6 +13308,7 @@ export default function App() {
                             })}
                         </div>
                     </div>
+                    </>)}
 
                 </main>
             </div>
@@ -18972,10 +19120,12 @@ const InvoiceModal = (props) => {
     }, [globalDateCmd, isOpen]);
 
     // --- EFFECTIVE LINE VALUES (what the invoice / ledger really carries) ---
-    // Purchase 'supplier' mode adds the extra expense into the item cost. Sales 'include'
-    // mode takes it out of the rate (the customer pays less per unit). Sales 'add' mode, or
-    // no expense at all, leaves the line untouched. The grid keeps showing what was typed;
-    // these figures feed the RIE / AIE boxes, the PDF and the save, so all three agree.
+    // Purchase 'supplier' mode adds the extra expense into the item cost. Purchase 'others'
+    // mode ALSO adds it to the effective line rate/value (the RIE / AIE boxes) so the landed
+    // cost is visible, but it is NOT part of this voucher's value because somebody else pays
+    // it. Sales 'include' mode takes it out of the rate (the customer pays less per unit).
+    // Sales 'add' mode, or no expense at all, leaves the line untouched. The grid keeps
+    // showing what was typed; these figures feed the RIE / AIE boxes, the PDF and the save.
     const expenseSplit = useMemo(() => {
         const rawTotals = items.map(it => {
             const q = Number(it.quantity) || 0;
@@ -18986,7 +19136,9 @@ const InvoiceModal = (props) => {
         const gross = round3(rawTotals.reduce((s, v) => s + v, 0));
         const qtySum = round3(items.reduce((s, it) => s + (Number(it.quantity) || 0), 0));
         const expTotal = round3(addlExpenses.reduce((s, e) => s + Number(e.amount || 0), 0));
-        const purchaseMerge = voucherType === 'purchase' && addlExpMode === 'supplier';
+        // 'others' also merges into the effective rate/amount (landed cost), it just never
+        // reaches the voucher total — that part is handled by addlExpToSupplier below.
+        const purchaseMerge = voucherType === 'purchase' && (addlExpMode === 'supplier' || addlExpMode === 'others');
         const salesInclude = voucherType === 'sales' && salesExpenseMode === 'include';
         const rows = items.map((it, idx) => {
             const q = Number(it.quantity) || 0;
@@ -20503,7 +20655,7 @@ const InvoiceModal = (props) => {
                                     const __alreadyMerged = voucherType === 'purchase' && __origRate > 0 &&
                                         Math.abs(Number(item.rate) - __origRate) > 0.0005;
 
-                                    if (['purchase', 'sales'].includes(voucherType) && totals.addlExpTotal > 0 && (voucherType !== 'purchase' || addlExpMode === 'supplier') && ((voucherType === 'purchase' && totals.totalQty > 0) || (voucherType === 'sales' && totals.itemsTotalGross > 0))) {
+                                    if (['purchase', 'sales'].includes(voucherType) && totals.addlExpTotal > 0 && (voucherType !== 'purchase' || addlExpInRates) && ((voucherType === 'purchase' && totals.totalQty > 0) || (voucherType === 'sales' && totals.itemsTotalGross > 0))) {
                                         if (__alreadyMerged) {
                                             rieDisplay = format3(Number(item.rate) || 0);
                                             aieDisplay = format3(Number(item.total) || 0);
@@ -20709,7 +20861,7 @@ const InvoiceModal = (props) => {
                                 <div className="ml-auto flex items-center gap-3">
                                     {voucherType === 'purchase' && (
                                         <span className={`text-[9px] px-1.5 py-0.5 rounded font-black uppercase ${addlExpMode === 'supplier' ? 'bg-emerald-100 text-emerald-700' : addlExpMode === 'others' ? 'bg-blue-100 text-blue-700' : 'bg-slate-200 text-slate-600'}`}>
-                                            {addlExpMode === 'supplier' ? 'Payable to this supplier · merged in rates' : addlExpMode === 'others' ? 'Paid by others · NOT added to item rates' : 'Recorded only · not in rates'}
+                                            {addlExpMode === 'supplier' ? 'Payable to this supplier · merged in rates' : addlExpMode === 'others' ? 'Paid by others · merged in rates · not in voucher value' : 'Recorded only · not in rates'}
                                         </span>
                                     )}
                                     <span className="text-[11px] font-black text-orange-700 font-mono">{format3(totals.addlExpTotal)} <span className="text-slate-400 text-[9px]">{currentSym}</span></span>
@@ -25567,7 +25719,7 @@ const HideCol = ({ name, id, onHide, color = 'inherit' }) => (
         <span style={{ color }}>{name}</span>
         <button 
             onClick={(e) => { e.stopPropagation(); onHide(id); }} 
-            className="opacity-0 group-hover:opacity-100 p-0.5 hover:bg-black/10 rounded transition-opacity"
+            className="hidden md:block opacity-0 group-hover:opacity-100 p-0.5 hover:bg-black/10 rounded transition-opacity"
             title={`Hide ${name}`}
         >
             <Minus size={10} />
@@ -25580,6 +25732,35 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
 
     // Filters
     const [filter, setFilter] = useState({ type: 'daybook', id: '', startDate: '', endDate: '' });
+    // Day Book mixes every ledger, so one running "balance" across it is meaningless.
+    // The column is suppressed in the Day Book grid (incl. its breakup view) and in the
+    // Day Book PDF only. Single-ledger views (party/account/item/expense…) keep their
+    // real closing-balance column.
+    const isDaybookView = filter.type === 'daybook';
+    const showRunningBalance = !isDaybookView;
+
+    // Mobile-adaptive toolbar: one MENU button replaces the crowded tool strip.
+    const [isMobileLedger, setIsMobileLedger] = useState(() => {
+        if (typeof window === 'undefined') return false;
+        return window.matchMedia ? window.matchMedia('(max-width: 767px)').matches : window.innerWidth < 768;
+    });
+    const [showMobileTools, setShowMobileTools] = useState(false);
+    useEffect(() => {
+        if (typeof window === 'undefined' || !window.matchMedia) {
+            const onResize = () => setIsMobileLedger(window.innerWidth < 768);
+            window.addEventListener('resize', onResize);
+            return () => window.removeEventListener('resize', onResize);
+        }
+        const mq = window.matchMedia('(max-width: 767px)');
+        const onChange = (e) => setIsMobileLedger(!!e.matches);
+        setIsMobileLedger(mq.matches);
+        if (mq.addEventListener) mq.addEventListener('change', onChange);
+        else mq.addListener(onChange);
+        return () => {
+            if (mq.removeEventListener) mq.removeEventListener('change', onChange);
+            else mq.removeListener(onChange);
+        };
+    }, []);
 
     // Currency Filter State
     const [viewCurrency, setViewCurrency] = useState('ALL');
@@ -25867,6 +26048,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             setViewCurrency('ALL');
             setVoucherTypeFilter(initialState?.voucherType || 'ALL');
             if (initialState?.openGraphView) { setShowGraphView(true); } else { setShowGraphView(false); }
+            setShowMobileTools(false);
             setSummarizeBy('');
 
             // ✅ Auto-hide tools if we have a direct report request (Daybook or Specific ID)
@@ -28271,6 +28453,9 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             let sumText = `Total Debit: ${formatCurrency(summary.debit)}   Total Credit: ${formatCurrency(summary.credit)}   Closing Balance: ${formatCurrency(summary.balance)}`;
             if (filter.type === 'item') {
                 sumText = `In Qty: ${summary.totalQtyIn}   Out Qty: ${summary.totalQtyOut}   Avg Rate: ${formatCurrency(summary.avgRate)}`;
+            } else if (isDaybookView) {
+                // No running balance / closing balance on the Day Book PDF.
+                sumText = `Total Debit: ${formatCurrency(summary.debit)}   Total Credit: ${formatCurrency(summary.credit)}`;
             }
             doc.setDrawColor(200); doc.setFillColor(245, 247, 250); doc.rect(14, 25, 270, 8, 'F');
             doc.setFontSize(10); doc.setTextColor(0); doc.text(sumText, 16, 30);
@@ -28307,9 +28492,20 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             } else {
                 const isTaxInvActive = ['purchase', 'sales', 'party', 'tax'].includes(filter.type);
                 head = isTaxInvActive
-                    ? [["Date", "Ref", "Tax Inv No.", "Type", "Particulars", "Debit", "Credit", "Value"]]
-                    : [["Date", "Ref", "Type", "Particulars", "Debit", "Credit", "Value"]];
+                    ? [["Date", "Ref", "Tax Inv No.", "Type", "Particulars", "Debit", "Credit", ...(showRunningBalance ? ["Value"] : [])]]
+                    : [["Date", "Ref", "Type", "Particulars", "Debit", "Credit", ...(showRunningBalance ? ["Value"] : [])]];
                 body = [];
+                // Pad arrays for expanded detail/narration rows, matched to the active column count.
+                const detailPad = (text) => {
+                    if (isTaxInvActive) {
+                        return showRunningBalance
+                            ? ["", "", "", text, "", "", "", ""]
+                            : ["", "", "", text, "", "", ""];
+                    }
+                    return showRunningBalance
+                        ? ["", "", "", text, "", "", ""]
+                        : ["", "", "", text, "", ""];
+                };
                 fullList.forEach(r => {
                     const rowData = [formatDate(r.date), r.ref];
                     if (isTaxInvActive) {
@@ -28319,21 +28515,21 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                         r.vchType,
                         r.isSummary ? (r.particulars || r.drName) : `${r.drName}/${r.crName}`,
                         r.displayIn ? formatCurrency(r.displayIn) : '-',
-                        r.displayOut ? formatCurrency(r.displayOut) : '-',
-                        `${formatCurrency(Math.abs(r.displayBalance))} ${r.displayBalance >= 0 ? 'Dr' : 'Cr'}`
+                        r.displayOut ? formatCurrency(r.displayOut) : '-'
                     );
+                    if (showRunningBalance) {
+                        rowData.push(`${formatCurrency(Math.abs(r.displayBalance))} ${r.displayBalance >= 0 ? 'Dr' : 'Cr'}`);
+                    }
                     body.push(rowData);
                     // Detailed rows if expanded
                     if (expandDetails && !r.isOpening && !r.isSummary) {
                         if (r.details && r.details.length > 0) {
                             r.details.filter(d => d.label !== 'Remark/Cause').forEach(d => {
-                                const pad = isTaxInvActive ? ["", "", "", `   ${d.label}: ${d.value}`, "", "", "", ""] : ["", "", "", `   ${d.label}: ${d.value}`, "", "", ""];
-                                body.push(pad);
+                                body.push(detailPad(`   ${d.label}: ${d.value}`));
                             });
                         }
                         if (r.narration) {
-                             const pad = isTaxInvActive ? ["", "", "", `   Narration: ${r.narration}`, "", "", "", ""] : ["", "", "", `   Narration: ${r.narration}`, "", "", ""];
-                             body.push(pad);
+                             body.push(detailPad(`   Narration: ${r.narration}`));
                         }
                     }
                 });
@@ -28533,6 +28729,14 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             { id: 'item', label: 'Item-wise Summary', hint: 'Grouped by product' }
         ];
     const isBreakupMode = summaryMode !== 'detailed';
+    const BREAKUP_MODE_OPTIONS = [
+        { id: 'detailed', label: 'Detailed Transactions', hint: 'All entries line by line' },
+        { id: 'daily', label: 'Daily Breakup Summary', hint: 'Date, Debit, Credit, Value' },
+        { id: 'weekly', label: 'Weekly Breakup Summary', hint: 'Week-wise totals' },
+        { id: 'monthly', label: 'Monthly Breakup Summary', hint: 'Month-wise totals' },
+        { id: 'quarterly', label: 'Quarterly Breakup Summary', hint: 'Quarter-wise totals' },
+        { id: 'annually', label: 'Annual Breakup Summary', hint: 'Year-wise totals' }
+    ];
     
     return (
         <>
@@ -28540,26 +28744,35 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             <div className="flex flex-col h-screen max-h-screen bg-white font-sans text-xs select-none overflow-hidden text-slate-900 border-2 border-[#2b5797]">
                 
                 {/* --- CONSOLIDATED TALLY HEADER (SINGLE LINE, NO WRAP) --- */}
-                <div className="bg-[#dceaff] text-[#1e3264] p-0.5 px-3 flex justify-between items-center flex-nowrap text-[11px] font-black border-b border-blue-400 shadow-sm z-[100] h-10">
-                    <div className="flex items-center gap-2">
+                <div className="bg-[#dceaff] text-[#1e3264] p-0.5 px-3 flex flex-col md:flex-row md:justify-between md:items-center flex-nowrap text-[11px] font-black border-b border-blue-400 shadow-sm z-[100] h-auto md:h-10">
+                    <div className="flex items-center gap-2 w-full md:w-auto min-w-0 py-0.5 md:py-0">
                         <button onClick={savedBreakupState ? restoreBreakupView : onBack} className="p-1 hover:bg-blue-200 rounded-sm text-[#2b5797] transition-colors" title={savedBreakupState ? `Back to ${savedBreakupState.summaryMode.toUpperCase()} View (ESC)` : 'Go Back'}><ArrowLeft size={18} /></button>
                         {savedBreakupState && (
                             <button onClick={restoreBreakupView} className="flex items-center gap-1 px-2 py-0.5 bg-indigo-100 border border-indigo-300 rounded text-[9px] font-black text-indigo-700 hover:bg-indigo-200 transition-colors" title="ESC: Back to breakup view">
                                 <ArrowLeft size={10} />â† {savedBreakupState.summaryMode.toUpperCase()} VIEW
                             </button>
                         )}
-                        <div className="flex items-center border-l border-blue-300 pl-2 border-r pr-3 mr-1">
-                            <span className="text-[12px] font-black truncate max-w-[260px] text-[#1e3264] uppercase" title={getLedgerHeaderName()}>
+                        <div className="flex items-center border-l border-blue-300 pl-2 border-r pr-2 mr-1 min-w-0 flex-1 md:flex-none">
+                            <span className="text-[12px] font-black truncate max-w-[150px] md:max-w-[260px] text-[#1e3264] uppercase" title={getLedgerHeaderName()}>
                                 {getLedgerHeaderName()}
                             </span>
                         </div>
+                        <button
+                            type="button"
+                            onClick={() => setShowMobileTools(true)}
+                            className="md:hidden flex items-center gap-1 px-2 py-1.5 bg-[#2b5797] text-white rounded shadow-sm active:scale-95 shrink-0"
+                            title="Open tools menu"
+                        >
+                            <Menu size={16} />
+                            <span className="text-[9px] font-black uppercase tracking-wide">Tools</span>
+                        </button>
                     </div>
 
                     {/* Summary Stats (Merged into Header) */}
                     {/* Redundant Summary Removed */}                    
 
                     {/* Controls & Actions */}
-                    <div className="flex flex-1 items-center gap-1 sm:gap-1.5 px-2 overflow-x-auto whitespace-nowrap hide-scrollbar">
+                    <div className="hidden md:flex flex-1 items-center gap-1 sm:gap-1.5 px-2 overflow-x-auto whitespace-nowrap hide-scrollbar">
                          <div className="flex items-center gap-1 bg-white/40 p-0.5 rounded border border-blue-200 mr-1 shrink-0">
                             <select 
                                 className="bg-transparent border-none text-[10px] font-black p-0 outline-none h-4 min-w-[70px] cursor-pointer"
@@ -28789,7 +29002,44 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                         )}
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    {/* MOBILE KEPT CONTROLS: date · DETL/COND · total vch · breakup */}
+                    <div className="flex md:hidden items-center gap-1 px-0.5 pb-1 w-full overflow-x-auto whitespace-nowrap hide-scrollbar">
+                        <div className="flex items-center gap-1 shrink-0">
+                            <button onClick={() => moveDateRange(-1)} className="p-1.5 bg-white border border-blue-300 rounded-l-[2px] text-[#2b5797] active:bg-blue-50" title="Previous Period (Alt+B)">
+                                <ChevronLeft size={11} fill="currentColor" />
+                            </button>
+                            <button onClick={() => setShowDateOptionsMenu(true)} className="flex flex-col items-center leading-[1] bg-white border-y border-blue-200 px-2 py-0.5 min-w-[104px] active:bg-blue-50" title="Change Date/Period">
+                                <span className="text-[7px] opacity-60 uppercase font-black text-[#2b5797] mb-0.5">Date</span>
+                                <div className="flex items-center gap-1">
+                                    <Calendar size={9} className="text-[#2b5797] opacity-80" />
+                                    <span className="text-[9px] font-black text-[#2b5797]">{getReportDuration()}</span>
+                                </div>
+                            </button>
+                            <button onClick={() => moveDateRange(1)} className="p-1.5 bg-white border border-blue-300 rounded-r-[2px] text-[#2b5797] active:bg-blue-50" title="Next Period (Alt+N)">
+                                <ChevronRight size={11} fill="currentColor" />
+                            </button>
+                        </div>
+
+                        <button onClick={() => setExpandDetails(!expandDetails)} className={`px-2 py-1 rounded-[2px] border text-[9.5px] font-black shrink-0 ${expandDetails ? 'bg-[#2b5797] text-white border-[#1e3e6d]' : 'bg-white border-blue-300 text-[#2b5797]'}`} title="Toggle detailed/condensed view">
+                            {expandDetails ? 'COND' : 'DETL'}
+                        </button>
+
+                        <div className="px-2 py-1 bg-[#eef5ff] border border-blue-300 text-[#1e3264] rounded-[2px] text-[9.5px] font-black shrink-0 flex items-center gap-1">
+                            <span className="text-[8px] opacity-70 uppercase font-extrabold text-[#2b5797]">Total Vch:</span>
+                            <span className="text-[10px] text-blue-900">{fullList.filter(r => !r.isOpening).length}</span>
+                        </div>
+
+                        <button
+                            onClick={() => setShowSummaryOptions(v => !v)}
+                            className={`px-2 py-1 rounded-[2px] border text-[9.5px] font-black flex items-center gap-1 shrink-0 ${summaryMode !== 'detailed' ? 'bg-[#2b5797] text-white border-[#1e3e6d]' : 'bg-white border-blue-300 text-[#2b5797]'}`}
+                            title="Breakup / Summary View"
+                        >
+                            <LayoutGrid size={11} strokeWidth={3} />
+                            {summaryMode === 'detailed' ? 'BREAKUP' : summaryMode.toUpperCase()}
+                        </button>
+                    </div>
+
+                    <div className="hidden md:flex items-center gap-2 shrink-0">
                         {displayCompanyName && (
                             <CompanyLogoBadge
                                 logoUrl={companyProfile?.logoDataUrl}
@@ -28800,6 +29050,127 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                         )}
                     </div>
                 </div>
+
+                {/* MOBILE BREAKUP PICKER (the desktop popup lives inside the hidden desktop strip) */}
+                {isMobileLedger && showSummaryOptions && (
+                    <div className="fixed inset-0 z-[140] bg-black/40 flex items-center justify-center p-3 md:hidden" onClick={() => setShowSummaryOptions(false)}>
+                        <div className="w-full max-w-[340px] bg-white border-2 border-[#2b5797] shadow-2xl rounded-lg overflow-hidden" onClick={e => e.stopPropagation()}>
+                            <div className="px-3 py-2 bg-[#eef5ff] border-b border-blue-200 text-[10px] font-black uppercase tracking-widest text-[#2b5797] flex items-center justify-between">
+                                <span>Breakup View</span>
+                                <button onClick={() => setShowSummaryOptions(false)} className="p-1 rounded hover:bg-blue-100"><X size={15} /></button>
+                            </div>
+                            <div className="p-2 max-h-[70vh] overflow-y-auto">
+                                {BREAKUP_MODE_OPTIONS.map(opt => (
+                                    <button
+                                        key={opt.id}
+                                        onClick={() => { setSummaryMode(opt.id); setShowSummaryOptions(false); setCurrentPage(1); }}
+                                        className={`grid grid-cols-1 gap-0.5 w-full text-left px-3 py-2 mb-1 text-[10.5px] font-black transition-colors rounded-[2px] border ${summaryMode === opt.id ? 'bg-[#2b5797] text-white border-[#1e3e6d]' : 'bg-white border-blue-100 hover:bg-blue-50 text-[#1e3264]'}`}
+                                    >
+                                        <span className="uppercase tracking-wide">{opt.label}</span>
+                                        <span className={`text-[9px] font-bold ${summaryMode === opt.id ? 'text-blue-100' : 'text-slate-500'}`}>{opt.hint}</span>
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* MOBILE TOOLS SHEET — every remaining tool in one menu */}
+                {isMobileLedger && showMobileTools && (
+                    <div className="fixed inset-0 z-[150] bg-black/50 flex items-end md:hidden" onClick={() => setShowMobileTools(false)}>
+                        <div className="w-full max-h-[82vh] bg-white rounded-t-2xl shadow-2xl flex flex-col" onClick={e => e.stopPropagation()}>
+                            <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 bg-[#eef5ff] rounded-t-2xl shrink-0">
+                                <span className="text-[11px] font-black uppercase tracking-widest text-[#2b5797]">Report Tools</span>
+                                <button onClick={() => setShowMobileTools(false)} className="p-1 rounded hover:bg-blue-100 text-[#2b5797]"><X size={18} /></button>
+                            </div>
+                            <div className="overflow-y-auto p-3 space-y-3">
+                                <div className="grid grid-cols-2 gap-2">
+                                    <label className="flex flex-col gap-1">
+                                        <span className="text-[9px] font-black uppercase tracking-wide text-slate-500">Currency</span>
+                                        <select className="p-2 border border-blue-200 rounded-lg text-[11px] font-black text-[#1e3264] bg-white outline-none" value={viewCurrency} onChange={(e) => setViewCurrency(e.target.value)}>
+                                            <option value="ALL">{currencies.find(c => c.isBase)?.symbol || 'BASE'}</option>
+                                            {currencies.filter(c => !c.isBase).map(c => (<option key={c.id} value={c.id}>{c.symbol}</option>))}
+                                        </select>
+                                    </label>
+                                    <label className="flex flex-col gap-1">
+                                        <span className="text-[9px] font-black uppercase tracking-wide text-slate-500">Voucher Type</span>
+                                        <select className="p-2 border border-blue-200 rounded-lg text-[11px] font-black text-[#1e3264] bg-white outline-none" value={voucherTypeFilter} onChange={(e) => setVoucherTypeFilter(e.target.value)}>
+                                            <option value="ALL">ALL TYPES</option>
+                                            <option value="sales">SALES</option>
+                                            <option value="purchase">PURCHASE</option>
+                                            <option value="in">RECEIPT</option>
+                                            <option value="out">PAYMENT</option>
+                                            <option value="contra">CONTRA</option>
+                                            <option value="journal">JOURNAL</option>
+                                            <option value="manufacturing">STOCK JOURNAL</option>
+                                        </select>
+                                    </label>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-2">
+                                    <button
+                                        onClick={() => { setSortOrder('date_desc'); setCurrentPage(1); setShowMobileTools(false); }}
+                                        className={`p-2.5 rounded-lg border text-[10px] font-black uppercase ${sortOrder === 'date_desc' ? 'bg-blue-700 text-white border-blue-800' : 'bg-white border-blue-300 text-[#2b5797]'}`}
+                                    >Newest First</button>
+                                    {supportsGraphView && (
+                                        <button
+                                            onClick={() => { setShowGraphView(v => !v); setShowMobileTools(false); }}
+                                            className={`p-2.5 rounded-lg border text-[10px] font-black uppercase ${showGraphView ? 'bg-indigo-700 text-white border-indigo-800' : 'bg-white border-blue-300 text-indigo-700'}`}
+                                        >{showGraphView ? 'Table View' : 'Graph View'}</button>
+                                    )}
+                                </div>
+
+                                {canSummarizeRegister && (
+                                    <div className="space-y-1.5">
+                                        <span className="text-[9px] font-black uppercase tracking-wide text-slate-500">Summarize</span>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            {summarizeOptions.map(opt => (
+                                                <button
+                                                    key={opt.id}
+                                                    onClick={() => { setSummarizeBy(opt.id); setSummarySortDir('desc'); setShowMobileTools(false); }}
+                                                    className={`p-2 rounded-lg border text-left ${summarizeBy === opt.id ? 'bg-[#2b5797] text-white border-[#1e3e6d]' : 'bg-white border-blue-200 text-[#1e3264]'}`}
+                                                >
+                                                    <span className="block text-[10px] font-black uppercase leading-tight">{opt.label}</span>
+                                                    <span className={`block text-[8px] font-bold ${summarizeBy === opt.id ? 'text-blue-100' : 'text-slate-500'}`}>{opt.hint}</span>
+                                                </button>
+                                            ))}
+                                        </div>
+                                        {summarizeBy && (
+                                            <button onClick={() => { setSummarizeBy(''); setShowMobileTools(false); }} className="w-full p-2 rounded-lg border border-blue-200 bg-white text-[10px] font-black uppercase text-[#1e3264]">Back to Register</button>
+                                        )}
+                                    </div>
+                                )}
+
+                                <div className="grid grid-cols-2 gap-2">
+                                    <button onClick={() => { downloadExcel(); setShowMobileTools(false); }} disabled={!!summarizeBy} className="p-2.5 rounded-lg border border-blue-300 bg-white text-[10px] font-black uppercase text-green-700 disabled:opacity-40">Excel (XLS)</button>
+                                    <button onClick={() => { downloadPDF(); setShowMobileTools(false); }} disabled={!!summarizeBy} className="p-2.5 rounded-lg border border-blue-300 bg-white text-[10px] font-black uppercase text-red-700 disabled:opacity-40">PDF</button>
+                                    <button onClick={() => { setShowSearch(v => !v); setShowMobileTools(false); }} className={`p-2.5 rounded-lg border text-[10px] font-black uppercase ${showSearch ? 'bg-blue-700 text-white border-blue-800' : 'bg-white border-blue-300 text-blue-700'}`}>{showSearch ? 'Hide Search' : 'Search'}</button>
+                                    <button onClick={() => { onOpenVoucherPicker(); setShowMobileTools(false); }} className="p-2.5 rounded-lg border border-blue-700 bg-blue-600 text-white text-[10px] font-black uppercase">Add Voucher</button>
+                                    {filter.type === 'tax' && (
+                                        <button onClick={() => { setShowV201(true); setShowMobileTools(false); }} className="col-span-2 p-2.5 rounded-lg border border-emerald-700 bg-emerald-600 text-white text-[10px] font-black uppercase">V201 Verify Report</button>
+                                    )}
+                                </div>
+
+                                {(selectedIds.size > 0 || hiddenStack.length > 0 || hiddenCols.size > 0) && (
+                                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200">
+                                        {selectedIds.size > 0 && (
+                                            <>
+                                                <button onClick={() => { handleHideSelected(); setShowMobileTools(false); }} className="p-2.5 rounded-lg border border-orange-500 bg-orange-500 text-white text-[10px] font-black uppercase">Hide ({selectedIds.size})</button>
+                                                <button onClick={() => { handleBulkRemove(); setShowMobileTools(false); }} className="p-2.5 rounded-lg border border-red-700 bg-red-600 text-white text-[10px] font-black uppercase">Remove</button>
+                                            </>
+                                        )}
+                                        {hiddenStack.length > 0 && (
+                                            <button onClick={() => { handleRestoreLast(); setShowMobileTools(false); }} className="p-2.5 rounded-lg border border-blue-300 bg-blue-100 text-[10px] font-black uppercase text-[#2b5797]">Restore Hidden</button>
+                                        )}
+                                        {hiddenCols.size > 0 && (
+                                            <button onClick={() => { restoreColumns(); setShowMobileTools(false); }} className="p-2.5 rounded-lg border border-blue-300 bg-blue-50 text-[10px] font-black uppercase text-[#2b5797]">Restore Columns</button>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                )}
 
                 {/* --- SEARCH BAR --- */}
                 {showSearch && (
@@ -29107,7 +29478,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                     </span>
                                 </div>
                             )}
-                            <table className="w-full border-collapse font-sans text-[11px] md:text-[12px]">
+                            <table className="w-full border-collapse font-sans text-[10px] md:text-[12px]">
                                 <thead className="sticky top-0 z-10">
                                     {isBreakupMode && isSalesPurchaseRegister ? (
                                         /* ── SALES/PURCHASE BREAKUP HEADERS ── */
@@ -29142,7 +29513,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                 <th className="p-1.5 border-r border-slate-300 text-right font-black" colSpan={2}>CURRENT TOTALS:</th>
                                                 <th className="p-1.5 border-r border-slate-300 text-right font-black text-green-700">{formatCurrency(summary.debit)}</th>
                                                 <th className="p-1.5 border-r border-slate-300 text-right font-black text-red-700">{formatCurrency(summary.credit)}</th>
-                                                <th className="p-1.5 border-r border-slate-300 text-right font-black">{formatCurrency(Math.abs(summary.balance))} {summary.balance >= 0 ? 'Dr' : 'Cr'}</th>
+                                                {showRunningBalance && <th className="p-1.5 border-r border-slate-300 text-right font-black">{formatCurrency(Math.abs(summary.balance))} {summary.balance >= 0 ? 'Dr' : 'Cr'}</th>}
                                                 <th className="p-1.5 text-center font-black">—</th>
                                             </tr>
                                             <tr className="bg-[#f0f5fc] text-slate-700 border-y border-slate-300">
@@ -29150,7 +29521,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                 <th className="p-1.5 border-r border-slate-300 text-center w-24">VOUCHERS</th>
                                                 <th className="p-1.5 border-r border-slate-300 text-right w-32 cursor-pointer select-none" onClick={() => toggleSortOrder('debit_asc', 'debit_desc')}>DEBIT ({displayCurrency})</th>
                                                 <th className="p-1.5 border-r border-slate-300 text-right w-32 cursor-pointer select-none" onClick={() => toggleSortOrder('credit_asc', 'credit_desc')}>CREDIT ({displayCurrency})</th>
-                                                <th className="p-1.5 border-r border-slate-300 text-right w-32">BALANCE</th>
+                                                {showRunningBalance && <th className="p-1.5 border-r border-slate-300 text-right w-32">BALANCE</th>}
                                                 <th className="p-1.5 text-center w-20">SUMMARY</th>
                                             </tr>
                                         </>
@@ -29215,33 +29586,33 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                 {isTallyItemLedger && !hiddenCols.has('item_qty_in') && (
                                                     <th className="p-1.5 border-r border-slate-300 text-right font-black text-green-700">{format3(summary.totalQtyIn || 0)}</th>
                                                 )}
-                                                {!hiddenCols.has('debit') && <th className="p-1.5 border-r border-slate-300 text-right font-black text-green-700">{formatCurrency(summary.debit)}</th>}
+                                                {!hiddenCols.has('debit') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-right font-black text-green-700 text-[8px] md:text-[11px] whitespace-nowrap">{formatCurrency(summary.debit)}</th>}
                                                 {isTallyItemLedger && !hiddenCols.has('item_qty_out') && (
                                                     <th className="p-1.5 border-r border-slate-300 text-right font-black text-red-700">{format3(summary.totalQtyOut || 0)}</th>
                                                 )}
-                                                {!hiddenCols.has('credit') && <th className="p-1.5 border-r border-slate-300 text-right font-black text-red-700">{formatCurrency(summary.credit)}</th>}
+                                                {!hiddenCols.has('credit') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-right font-black text-red-700 text-[8px] md:text-[11px] whitespace-nowrap">{formatCurrency(summary.credit)}</th>}
                                                 {isTallyItemLedger && !hiddenCols.has('qty_bal') && (
                                                     <th className="p-1.5 border-r border-slate-300 text-right font-black">{format3(summary.balanceQty)}</th>
                                                 )}
-                                                {!hiddenCols.has('bal') && (
+                                                {showRunningBalance && !hiddenCols.has('bal') && (
                                                     <th className="p-1.5 text-right font-black">{isTallyItemLedger ? formatCurrency(summary.closingStockValue || 0) : <>{formatCurrency(Math.abs(summary.balance))} {summary.balance >= 0 ? 'Dr' : 'Cr'}</>}</th>
                                                 )}
                                             </tr>
                                             <tr className="bg-[#f0f5fc] text-slate-700 border-y border-slate-300">
-                                                {!hiddenCols.has('check') && <th className="p-1.5 border-r border-slate-300 text-left w-6"><input type="checkbox" onChange={() => toggleSelectAll(processedData)} checked={processedData.length > 0 && selectedIds.size === processedData.length} /></th>}
-                                                {!hiddenCols.has('date') && <th className="p-1.5 border-r border-slate-300 text-left w-20 cursor-pointer select-none" onClick={() => toggleSortOrder('date_asc', 'date_desc')}><HideCol name="DATE" id="date" onHide={toggleColumn} /></th>}
-                                                {!hiddenCols.has('vch') && <th className="p-1.5 border-r border-slate-300 text-left w-28"><HideCol name="VCH TYPE" id="vch" onHide={toggleColumn} /></th>}
-                                                {!hiddenCols.has('part') && <th className="p-1.5 border-r border-slate-300 text-left"><HideCol name="PARTICULARS" id="part" onHide={toggleColumn} /></th>}
-                                                {!hiddenCols.has('ref') && <th className="p-1.5 border-r border-slate-300 text-left w-24 cursor-pointer select-none" onClick={() => toggleSortOrder('ref_asc', 'ref_desc')}><HideCol name="REF" id="ref" onHide={toggleColumn} /></th>}
+                                                {!hiddenCols.has('check') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-left w-6"><input type="checkbox" onChange={() => toggleSelectAll(processedData)} checked={processedData.length > 0 && selectedIds.size === processedData.length} /></th>}
+                                                {!hiddenCols.has('date') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-left w-[54px] md:w-20 cursor-pointer select-none text-[8px] md:text-[11px] leading-tight" onClick={() => toggleSortOrder('date_asc', 'date_desc')}><HideCol name="DATE" id="date" onHide={toggleColumn} /></th>}
+                                                {!hiddenCols.has('vch') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-left w-[50px] md:w-28 text-[8px] md:text-[11px] leading-tight"><HideCol name="VCH TYPE" id="vch" onHide={toggleColumn} /></th>}
+                                                {!hiddenCols.has('part') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-left"><HideCol name="PARTICULARS" id="part" onHide={toggleColumn} /></th>}
+                                                {!hiddenCols.has('ref') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-left w-[52px] md:w-24 cursor-pointer select-none text-[8px] md:text-[11px] leading-tight" onClick={() => toggleSortOrder('ref_asc', 'ref_desc')}><HideCol name="REF" id="ref" onHide={toggleColumn} /></th>}
                                                 {['purchase', 'sales', 'party', 'tax'].includes(filter.type) && (
                                                     <th className="p-1.5 border-r border-slate-300 text-left w-24 font-black">Tax Inv No.</th>
                                                 )}
                                                 {isTallyItemLedger && !hiddenCols.has('item_qty_in') && <th className="p-1.5 border-r border-slate-300 text-right w-24"><HideCol name="QTY IN" id="item_qty_in" onHide={toggleColumn} /></th>}
-                                                {!hiddenCols.has('debit') && <th className="p-1.5 border-r border-slate-300 text-right w-32 cursor-pointer select-none" onClick={() => toggleSortOrder('debit_asc', 'debit_desc')}><HideCol name={`DEBIT (${displayCurrency})`} id="debit" onHide={toggleColumn} /></th>}
+                                                {!hiddenCols.has('debit') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-right w-[62px] md:w-32 cursor-pointer select-none text-[8px] md:text-[11px] leading-tight" onClick={() => toggleSortOrder('debit_asc', 'debit_desc')}><HideCol name={`DEBIT (${displayCurrency})`} id="debit" onHide={toggleColumn} /></th>}
                                                 {isTallyItemLedger && !hiddenCols.has('item_qty_out') && <th className="p-1.5 border-r border-slate-300 text-right w-24"><HideCol name="QTY OUT" id="item_qty_out" onHide={toggleColumn} /></th>}
-                                                {!hiddenCols.has('credit') && <th className="p-1.5 border-r border-slate-300 text-right w-32 cursor-pointer select-none" onClick={() => toggleSortOrder('credit_asc', 'credit_desc')}><HideCol name={`CREDIT (${displayCurrency})`} id="credit" onHide={toggleColumn} /></th>}
+                                                {!hiddenCols.has('credit') && <th className="p-0.5 md:p-1.5 border-r border-slate-300 text-right w-[62px] md:w-32 cursor-pointer select-none text-[8px] md:text-[11px] leading-tight" onClick={() => toggleSortOrder('credit_asc', 'credit_desc')}><HideCol name={`CREDIT (${displayCurrency})`} id="credit" onHide={toggleColumn} /></th>}
                                                 {isTallyItemLedger && !hiddenCols.has('qty_bal') && <th className="p-1.5 border-r border-slate-300 text-right w-24"><HideCol name="QTY BALANCE" id="qty_bal" onHide={toggleColumn} /></th>}
-                                                {!hiddenCols.has('bal') && <th className="p-1.5 text-right w-32"><HideCol name={isTallyItemLedger ? 'CLOSING STOCK' : 'VALUE'} id="bal" onHide={toggleColumn} /></th>}
+                                                {showRunningBalance && !hiddenCols.has('bal') && <th className="p-1.5 text-right w-32"><HideCol name={isTallyItemLedger ? 'CLOSING STOCK' : 'VALUE'} id="bal" onHide={toggleColumn} /></th>}
                                             </tr>
                                         </>
                                     )}
@@ -29254,7 +29625,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                     ? (11 - ['check','date','ref','cust','part','bags','qty','rate','amount','due_date','payment'].filter(c => hiddenCols.has(c)).length + (['purchase', 'sales', 'party', 'tax'].includes(filter.type) ? 1 : 0)) 
                                                     : (isTallyItemLedger 
                                                         ? (11 - ['check','date','vch','part','ref','item_qty_in','debit','item_qty_out','credit','qty_bal','bal'].filter(c => hiddenCols.has(c)).length) 
-                                                        : (8 - ['check','date','vch','part','ref','debit','credit','bal'].filter(c => hiddenCols.has(c)).length + (['purchase', 'sales', 'party', 'tax'].includes(filter.type) ? 1 : 0)))
+                                                        : (8 - ['check','date','vch','part','ref','debit','credit','bal'].filter(c => hiddenCols.has(c)).length - (showRunningBalance ? 0 : 1) + (['purchase', 'sales', 'party', 'tax'].includes(filter.type) ? 1 : 0)))
                                             } className="p-20 text-center">
                                                 <div className="flex flex-col items-center gap-3 opacity-30">
                                                     <FileSearch size={48} />
@@ -29337,7 +29708,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                             <td className="p-2 border-r border-indigo-100 text-center text-slate-600 font-black">{row.crName}</td>
                                                             <td className={`p-2 border-r border-indigo-100 text-right font-black ${row.displayIn > 0 ? 'text-green-700' : 'text-slate-300'}`}>{row.displayIn > 0 ? formatCurrency(row.displayIn) : '-'}</td>
                                                             <td className={`p-2 border-r border-indigo-100 text-right font-black ${row.displayOut > 0 ? 'text-red-700' : 'text-slate-300'}`}>{row.displayOut > 0 ? formatCurrency(row.displayOut) : '-'}</td>
-                                                            <td className="p-2 border-r border-indigo-100 text-right font-black text-slate-900">{formatCurrency(Math.abs(row.displayBalance))} <span className="text-[9px] text-slate-500">{row.displayBalance >= 0 ? 'Dr' : 'Cr'}</span></td>
+                                                            {showRunningBalance && <td className="p-2 border-r border-indigo-100 text-right font-black text-slate-900">{formatCurrency(Math.abs(row.displayBalance))} <span className="text-[9px] text-slate-500">{row.displayBalance >= 0 ? 'Dr' : 'Cr'}</span></td>}
                                                             <td className="p-2 text-center" onClick={(e) => e.stopPropagation()}>
                                                                 {isItemLedgerReport ? (
                                                                     <button
@@ -29366,7 +29737,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                 className={`cursor-pointer hover:bg-[#fff9e6] border-b border-slate-100 transition-colors ${focusedRowIndex === idx ? 'bg-[#ffe699] ring-2 ring-blue-600 ring-inset outline-none relative z-10' : (selectedIds.has(row.id) ? 'bg-[#fff5cc]' : (idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/50'))}`}
                                             >
                                                 {!hiddenCols.has('check') && (
-                                                    <td className="p-1.5 border-r border-slate-300 text-center" onClick={(e) => e.stopPropagation()}>
+                                                    <td className="p-0.5 md:p-1.5 border-r border-slate-300 text-center" onClick={(e) => e.stopPropagation()}>
                                                         {(!row.isSummary && !row.isOpening) && <input 
                                                             type="checkbox" 
                                                             checked={selectedIds.has(row.id)} 
@@ -29374,7 +29745,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                         />}
                                                     </td>
                                                 )}
-                                                {!hiddenCols.has('date') && <td className={`p-1.5 border-r border-slate-100 font-bold ${row.isSummary ? 'text-indigo-700 text-[10px] whitespace-nowrap' : 'text-slate-500'}`}>{row.isSummary ? (row.particulars || row.drName || '') : row.isOpening ? '' : formatDate(row.date)}</td>}
+                                                {!hiddenCols.has('date') && <td className={`px-0.5 py-1 md:p-1.5 border-r border-slate-100 font-bold whitespace-nowrap ${row.isSummary ? 'text-indigo-700 text-[9px] md:text-[10px]' : 'text-slate-500 text-[8px] md:text-[11px]'}`}>{row.isSummary ? (row.particulars || row.drName || '') : row.isOpening ? '' : formatDate(row.date)}</td>}
                                                 {isSalesPurchaseRegister ? (
                                                     <>
                                                         {!hiddenCols.has('ref') && <td className="p-1.5 border-r border-slate-100 font-bold text-blue-600/70"><HighlightText text={row.ref} terms={sxTerms} /></td>}
@@ -29438,14 +29809,14 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                 ) : (
                                                     <>
                                                         {!hiddenCols.has('vch') && (
-                                                            <td className="p-1.5 border-r border-slate-100">
-                                                                <span className={`px-1 rounded-[2px] text-[9px] font-black uppercase border ${row.vchType === 'JOURNAL' ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-slate-100 text-slate-600 border-slate-200'}`}><HighlightText text={row.vchType} terms={sxTerms} /></span>
+                                                            <td className="px-0.5 py-1 md:p-1.5 border-r border-slate-100">
+                                                                <span className={`px-0.5 md:px-1 rounded-[2px] text-[7px] md:text-[9px] leading-[1.05] break-all inline-block max-w-full font-black uppercase border ${row.vchType === 'JOURNAL' ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-slate-100 text-slate-600 border-slate-200'}`}><HighlightText text={row.vchType} terms={sxTerms} /></span>
                                                             </td>
                                                         )}
                                                         {!hiddenCols.has('part') && (
-                                                            <td className="p-1.5 border-r border-slate-100 relative">
+                                                            <td className="px-1 py-1 md:p-1.5 border-r border-slate-100 relative">
                                                                 <div className="flex flex-col">
-                                                                    <span className="font-black text-slate-900"><HighlightText text={row.isSummary ? (row.crName || '') : row.particulars} terms={sxTerms} /></span>
+                                                                    <span className="font-black text-slate-900 break-words"><HighlightText text={row.isSummary ? (row.crName || '') : row.particulars} terms={sxTerms} /></span>
                                                                     {rowBadges && <span className="flex flex-wrap gap-1 mt-0.5">{rowBadges.map((f) => <span key={f} className="px-1 rounded-[2px] bg-blue-100 text-[#2b5797] border border-blue-200 text-[8px] font-black uppercase tracking-tight">{f}</span>)}</span>}
                                                                     {expandDetails && row.details && (
                                                                         <div className="mt-1 pl-4 border-l border-blue-200 text-[10px] text-slate-500 animate-in slide-in-from-left-2">
@@ -29461,20 +29832,20 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                                 </div>
                                                             </td>
                                                         )}
-                                                        {!hiddenCols.has('ref') && <td className="p-1.5 border-r border-slate-100 font-bold text-blue-600/70"><HighlightText text={row.ref} terms={sxTerms} /></td>}
+                                                        {!hiddenCols.has('ref') && <td className="px-0.5 py-1 md:p-1.5 border-r border-slate-100 font-bold text-blue-600/70 text-[8px] md:text-[11px] break-all"><HighlightText text={row.ref} terms={sxTerms} /></td>}
                                                         {['purchase', 'sales', 'party', 'tax'].includes(filter.type) && (
                                                             <td className="p-1.5 border-r border-slate-100 text-slate-600 font-medium">{row.taxInvNo || '-'}</td>
                                                         )}
                                                         {isTallyItemLedger && !hiddenCols.has('item_qty_in') && <td className={`p-1.5 border-r border-slate-100 text-right font-black ${safeNum(row.qtyIn) > 0 ? 'text-green-700' : 'text-slate-300'}`}>{row.isOpening ? '-' : (safeNum(row.qtyIn) > 0 ? format3(safeNum(row.qtyIn)) : '-')}</td>}
-                                                        {!hiddenCols.has('debit') && <td className={`p-1.5 border-r border-slate-100 text-right font-black ${row.displayIn > 0 ? 'text-green-700' : 'text-slate-300'}`}>{row.displayIn > 0 ? formatCurrency(row.displayIn) : '-'}</td>}
+                                                        {!hiddenCols.has('debit') && <td className={`px-0.5 py-1 md:p-1.5 border-r border-slate-100 text-right font-black text-[8px] md:text-[11px] whitespace-nowrap ${row.displayIn > 0 ? 'text-green-700' : 'text-slate-300'}`}>{row.displayIn > 0 ? formatCurrency(row.displayIn) : '-'}</td>}
                                                         {isTallyItemLedger && !hiddenCols.has('item_qty_out') && <td className={`p-1.5 border-r border-slate-100 text-right font-black ${safeNum(row.qtyOut) > 0 ? 'text-red-700' : 'text-slate-300'}`}>{row.isOpening ? '-' : (safeNum(row.qtyOut) > 0 ? format3(safeNum(row.qtyOut)) : '-')}</td>}
-                                                        {!hiddenCols.has('credit') && <td className={`p-1.5 border-r border-slate-100 text-right font-black ${row.displayOut > 0 ? 'text-red-700' : 'text-slate-300'}`}>{row.displayOut > 0 ? formatCurrency(row.displayOut) : '-'}</td>}
+                                                        {!hiddenCols.has('credit') && <td className={`px-0.5 py-1 md:p-1.5 border-r border-slate-100 text-right font-black text-[8px] md:text-[11px] whitespace-nowrap ${row.displayOut > 0 ? 'text-red-700' : 'text-slate-300'}`}>{row.displayOut > 0 ? formatCurrency(row.displayOut) : '-'}</td>}
                                                         {isTallyItemLedger && !hiddenCols.has('qty_bal') && (
                                                             <td className="p-1.5 border-r border-slate-100 text-right font-black text-slate-800 bg-blue-50/10">
                                                                 {format3(row.displayBalanceQty)}
                                                             </td>
                                                         )}
-                                                        {!hiddenCols.has('bal') && (
+                                                        {showRunningBalance && !hiddenCols.has('bal') && (
                                                             <td className="p-1.5 text-right font-black text-slate-900 tracking-tight" title={isTallyItemLedger && row.closingStockValue !== undefined ? (itemClsBasis === 'fifo' ? `FIFO Value: ${formatCurrency(row.closingStockValue || 0)} (${format3(row.displayBalanceQty)} qty @ ${formatCurrency(row.clsValuationPrice || 0)} FIFO rate)` : `${format3(row.displayBalanceQty)} qty x ${formatCurrency(row.clsValuationPrice || 0)} avg ${itemClsBasis === 'sales' ? 'sales' : 'purchase'} price`) : undefined}>
                                                                 {isTallyItemLedger && row.closingStockValue !== undefined
                                                                     ? formatCurrency(row.closingStockValue)
