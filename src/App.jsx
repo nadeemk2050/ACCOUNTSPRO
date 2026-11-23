@@ -12998,7 +12998,12 @@ export default function App() {
                                             hint: 'Cash & bank register',
                                             shortcut: '',
                                             icon: Wallet,
-                                            onClick: () => setActiveModal('cashier_register')
+                                            onClick: () => setActiveModal('cashier_register'),
+                                            value: (
+                                                <span className={`w-full font-mono text-[12px] font-black leading-none ${cashSummaryGrandTotal >= 0 ? 'text-[#005994]' : 'text-[#df2121]'}`}>
+                                                    {currencySymbol} {Number(cashSummaryGrandTotal).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                                                </span>
+                                            )
                                         },
                                         {
                                             key: 'stock_summary',
@@ -13006,7 +13011,17 @@ export default function App() {
                                             hint: 'Inventory & valuation',
                                             shortcut: 'S',
                                             icon: Layers,
-                                            onClick: () => setActiveModal('stock_inventory')
+                                            onClick: () => setActiveModal('stock_inventory'),
+                                            value: (
+                                                <span className="flex w-full flex-col gap-0.5">
+                                                    <span className="font-mono text-[11px] font-black leading-none text-[#00457c]">
+                                                        {currencySymbol} {Number(stockSummaryGrandTotal.val).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                                                    </span>
+                                                    <span className="text-[8px] font-black uppercase tracking-tight text-[#005994]/60">
+                                                        {formatQty(stockSummaryGrandTotal.qty)} {units.find(u => u.isBase)?.symbol || 'Units'}
+                                                    </span>
+                                                </span>
+                                            )
                                         }
                                     ].map((action) => {
                                         const Icon = action.icon;
@@ -13029,6 +13044,9 @@ export default function App() {
                                                     <span className="text-[12px] font-black uppercase leading-tight tracking-tight text-[#1e3264]">{action.label}</span>
                                                     <span className="text-[9px] font-semibold leading-snug text-slate-500">{action.hint}</span>
                                                 </span>
+                                                {action.value && (
+                                                    <span className="mt-auto w-full border-t border-blue-100 pt-1.5">{action.value}</span>
+                                                )}
                                             </button>
                                         );
                                     })}
@@ -13043,6 +13061,29 @@ export default function App() {
                                 <span className="text-[11px] font-black uppercase tracking-widest">All Registers</span>
                                 <ArrowRight size={16} />
                             </button>
+
+                            {/* MOBILE STATS STRIP — vouchers / ledgers / logs */}
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-blue-100 bg-white px-3 py-2 text-[10px] font-semibold text-slate-500 select-none">
+                                <span title={`${voucherStats.total} voucher(s) in the selected period (${statsPeriod?.label || ''}) · ${voucherTotals.total} in total`}>
+                                    Vouchers: <span className="font-black text-[#005994]">{voucherTotals.total}</span>
+                                    {voucherStats.total !== voucherTotals.total && (
+                                        <span className="ml-1 text-[9px] font-bold text-slate-400">({voucherStats.total} in period)</span>
+                                    )}
+                                </span>
+                                <span className="text-slate-300">|</span>
+                                <span>
+                                    Ledgers: <span className="font-black text-[#005994]">{masterStats.items.find(i => i.label === 'Ledgers (Total)')?.count || 0}</span>
+                                </span>
+                                <span className="text-slate-300">|</span>
+                                <button
+                                    type="button"
+                                    onClick={() => setActiveModal('system_logs')}
+                                    className="hover:text-[#005994] hover:underline transition-colors cursor-pointer"
+                                    title="View Log History"
+                                >
+                                    Logs: <span className="font-black text-[#005994]">{displayLogCount}</span>
+                                </button>
+                            </div>
                         </div>
                     )}
 
