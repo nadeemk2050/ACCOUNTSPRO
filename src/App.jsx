@@ -14024,6 +14024,8 @@ export default function App() {
                 onDeleteTransaction={handleDeleteTransaction}
                 onQuickCreate={handleQuickCreate}
                 companyProfile={companyProfile}
+                displayCompanyName={displayCompanyName}
+                invoices={invoices}
                 vehicles={vehicles}
                 liveStockBalances={liveStockBalances}
                 stockJournals={stockJournals} // ✅ PASS PROP
@@ -14069,6 +14071,8 @@ export default function App() {
                 currencySymbol={currencySymbol}
                 showToast={setToast}
                 companyProfile={companyProfile}
+                displayCompanyName={displayCompanyName}
+                invoices={invoices}
                 vehicles={vehicles}
                 liveStockBalances={liveStockBalances}
                 stockJournals={stockJournals} // ✅ PASS PROP
@@ -15820,6 +15824,7 @@ export default function App() {
 // --- Sub-Components ---
 
 const StatisticsModal = ({ isOpen, onClose, onBack, zIndex, statsPeriod, voucherStats, voucherStatsAll, masterStats, bagStats, onOpenBags, onDrillDown }) => {
+    const packageLabel = usePackageLabel();
     // Voucher rows can be shown for the selected period or for ALL dates.
     // Defaults to ALL when the period is empty but vouchers exist elsewhere, so the
     // report never looks broken after importing Tally data from another financial year.
@@ -18360,7 +18365,7 @@ let INV_ROW_SEQ = 0;
 const newItemRowKey = () => `item-${Date.now()}-${INV_ROW_SEQ++}`;
 
 const InvoiceModal = (props) => {
-    const { isOpen, onClose, onBack, zIndex, type, user, subUser, dataOwnerId, products, parties, locations, expenses, accounts, lots, taxRates, initialData, lastDate, onUpdateDate, onQuickCreate, currencySymbol, showToast, globalDateCmd, onSwitch, companyProfile, vehicles, onDeleteTransaction, liveStockBalances, stockJournals } = props;
+    const { isOpen, onClose, onBack, zIndex, type, user, subUser, dataOwnerId, products, parties, locations, expenses, accounts, lots, taxRates, initialData, lastDate, onUpdateDate, onQuickCreate, currencySymbol, showToast, globalDateCmd, onSwitch, companyProfile, vehicles, onDeleteTransaction, liveStockBalances, stockJournals, displayCompanyName, invoices } = props;
     const companyBanks = companyProfile?.banks || [];
     // Company-wide wording for finished packages (default "Bags", renameable to Pipes/Rolls/…)
     const packageLabel = usePackageLabel();
@@ -18372,6 +18377,16 @@ const InvoiceModal = (props) => {
         currencyId: 'BASE', exchangeRate: 1,
         containerNo: '', sealNo: '', otherRef: '',
         vehicleNo: '',
+        driverName: '',
+        transportMode: 'vehicle',
+        poDate: '',
+        invoicePackingType: 'loose',
+        invoicePackingBagsQty: '',
+        invoicePackingPalletsQty: '',
+        invoicePackingManualText: '',
+        invoicePaymentTerms: [],
+        notifyPartyName: '',
+        notifyPartyAddress: '',
         bankDetails: null,
         packingType: 'loose',
         // New Shipping Details
@@ -18418,9 +18433,27 @@ const InvoiceModal = (props) => {
         selectedHeading: 'TAX INVOICE',
         stampScale: 1.0,
         documentType: 'invoice', // 'invoice', 'packing_list', etc.
-        generateMode: 'single', // 'single' or 'all'
+        generateMode: 'details', // 'details' | 'single' | 'all'
         showExpenses: false, // Sales: show additional-expenses breakdown in the generated PDF
-        addExpenseToTotal: true // Sales 'expenses not included in rates': print the expense total line and include it in the printed total
+        addExpenseToTotal: true, // Sales 'expenses not included in rates': print the expense total line and include it in the printed total
+        // Edit All Details tab
+        transportMode: 'vehicle', // 'vehicle' | 'vessel'
+        vehicleNo: '',
+        driverName: '',
+        vesselName: '',
+        voyageNo: '',
+        poNo: '',
+        poDate: '',
+        loadingFrom: '',
+        packingType: 'loose', // 'loose' | 'pallets' | 'bags' | 'manual'
+        packingBagsQty: '',
+        packingPalletsQty: '',
+        packingManualText: '',
+        finalDestination: '',
+        paymentTerms: [],
+        notifyPartyName: '',
+        notifyPartyAddress: '',
+        countryOfOrigin: ''
     });
 
     // ── LOT QUICK-CREATE (stay inside this voucher) ──────────────────────────
@@ -18598,6 +18631,34 @@ const InvoiceModal = (props) => {
         }
     }, [isOpen, showInvoiceOptions, dataOwnerId, user]);
 
+    // Seed the "Edit All Details" tab from the voucher whenever the panel opens.
+    useEffect(() => {
+        if (!isOpen || !showInvoiceOptions) return;
+        setPrintOptions(prev => ({
+            ...prev,
+            generateMode: 'details',
+            transportMode: formData.transportMode || (formData.vesselName ? 'vessel' : 'vehicle'),
+            vehicleNo: formData.vehicleNo || '',
+            vesselName: formData.vesselName || '',
+            voyageNo: formData.voyageNo || '',
+            poNo: formData.otherRef || '',
+            poDate: formData.poDate || '',
+            loadingFrom: formData.portOfLoading || '',
+            driverName: formData.driverName || '',
+            packingType: formData.invoicePackingType || 'loose',
+            packingBagsQty: formData.invoicePackingBagsQty || '',
+            packingPalletsQty: formData.invoicePackingPalletsQty || '',
+            packingManualText: formData.invoicePackingManualText || '',
+            finalDestination: formData.finalDestination || '',
+            paymentTerms: Array.isArray(formData.invoicePaymentTerms) ? formData.invoicePaymentTerms : [],
+            notifyPartyName: formData.notifyPartyName || '',
+            notifyPartyAddress: formData.notifyPartyAddress || '',
+            countryOfOrigin: formData.countryOfOrigin || ''
+        }));
+        setDocPreviewNonce(n => n + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isOpen, showInvoiceOptions]);
+
     // Fetch remaining (unsold) bag counts when Sales Voucher is open
     useEffect(() => {
         if (isOpen && voucherType === 'sales') {
@@ -18712,6 +18773,16 @@ const InvoiceModal = (props) => {
                     containers: initialData.containers || (initialData.containerNo ? [{ id: 1, containerNo: initialData.containerNo, sealNo: initialData.sealNo }] : [{ id: 1, containerNo: '', sealNo: '' }]),
                     otherRef: initialData.otherRef || '',
                     vehicleNo: initialData.vehicleNo || '',
+                    driverName: initialData.driverName || '',
+                    transportMode: initialData.transportMode || (initialData.vesselName ? 'vessel' : 'vehicle'),
+                    poDate: initialData.poDate || '',
+                    invoicePackingType: initialData.invoicePackingType || 'loose',
+                    invoicePackingBagsQty: initialData.invoicePackingBagsQty || '',
+                    invoicePackingPalletsQty: initialData.invoicePackingPalletsQty || '',
+                    invoicePackingManualText: initialData.invoicePackingManualText || '',
+                    invoicePaymentTerms: Array.isArray(initialData.invoicePaymentTerms) ? initialData.invoicePaymentTerms : [],
+                    notifyPartyName: initialData.notifyPartyName || '',
+                    notifyPartyAddress: initialData.notifyPartyAddress || '',
                     bankDetails: initialData.bankDetails || null,
                     companyBankId: initialData.companyBankId || '', // Load Selected Company Bank
                     packingType: initialData.packingType || (initialData.jumboEnabled ? 'bags' : 'loose'),
@@ -18941,6 +19012,16 @@ const InvoiceModal = (props) => {
                     containers: [{ id: 1, containerNo: '', sealNo: '' }],
                     otherRef: '',
                     vehicleNo: '',
+                    driverName: '',
+                    transportMode: 'vehicle',
+                    poDate: '',
+                    invoicePackingType: 'loose',
+                    invoicePackingBagsQty: '',
+                    invoicePackingPalletsQty: '',
+                    invoicePackingManualText: '',
+                    invoicePaymentTerms: [],
+                    notifyPartyName: '',
+                    notifyPartyAddress: '',
                     bankDetails: null,
                     companyBankId: '',
                     packingType: 'loose',
@@ -19268,6 +19349,204 @@ const InvoiceModal = (props) => {
             addExpenseToTotal: printOptions.addExpenseToTotal !== false
         };
     }, [items, invExpenses, enableTax, selectedTaxId, voucherType, affectRates, taxRates, formData.exchangeRate, taxPercent, addlExpenses, salesExpenseMode, printOptions.addExpenseToTotal, addlExpToSupplier, expenseSplit]);
+
+    // ── LIVE DOCUMENT PREVIEW (right-hand pane of Generate Documents) ───────
+    // Builds the exact payload the download buttons use, renders it with the real PDF
+    // generator and keeps a blob URL for the embedded preview. Debounced so typing in
+    // the options panel never blocks the UI.
+    const docPreviewUrlRef = useRef('');
+    const [docPreviewUrl, setDocPreviewUrl] = useState('');
+    const [docPreviewLoading, setDocPreviewLoading] = useState(false);
+    const [docPreviewError, setDocPreviewError] = useState('');
+    // Details edits are applied to the preview only when the user clicks "Update Preview"
+    // (regenerating the PDF on every keystroke made the viewer reload/flash).
+    const [docPreviewNonce, setDocPreviewNonce] = useState(0);
+    const [detailsDirty, setDetailsDirty] = useState(false);
+    const [showAllDetailsContainers, setShowAllDetailsContainers] = useState(false);
+
+    const replaceDocPreviewUrl = (url) => {
+        if (docPreviewUrlRef.current && docPreviewUrlRef.current.startsWith('blob:')) {
+            try { URL.revokeObjectURL(docPreviewUrlRef.current); } catch { /* ignore */ }
+        }
+        docPreviewUrlRef.current = url || '';
+        setDocPreviewUrl(url || '');
+    };
+
+    const documentDetailsPayload = () => ({
+        transportMode: printOptions.transportMode || 'vehicle',
+        vehicleNo: printOptions.vehicleNo || '',
+        driverName: printOptions.driverName || '',
+        vesselName: printOptions.vesselName || '',
+        voyageNo: printOptions.voyageNo || '',
+        poNo: printOptions.poNo || '',
+        poDate: printOptions.poDate || '',
+        loadingFrom: printOptions.loadingFrom || '',
+        packingType: printOptions.packingType || 'loose',
+        packingBagsQty: printOptions.packingBagsQty || '',
+        packingPalletsQty: printOptions.packingPalletsQty || '',
+        packingManualText: printOptions.packingManualText || '',
+        finalDestination: printOptions.finalDestination || '',
+        paymentTerms: Array.isArray(printOptions.paymentTerms) ? printOptions.paymentTerms : [],
+        notifyPartyName: printOptions.notifyPartyName || '',
+        notifyPartyAddress: printOptions.notifyPartyAddress || '',
+        countryOfOrigin: printOptions.countryOfOrigin || ''
+    });
+
+    const updateDetailContainer = (index, patch) => {
+        setFormData(prev => {
+            const list = [...(prev.containers || [])];
+            list[index] = { ...(list[index] || {}), ...patch };
+            return { ...prev, containers: list };
+        });
+        setDetailsDirty(true);
+    };
+    const addDetailContainer = () => {
+        setFormData(prev => ({ ...prev, containers: [...(prev.containers || []), { id: Date.now(), size: '20', containerNo: '', sealNo: '' }] }));
+        setShowAllDetailsContainers(true);
+        setDetailsDirty(true);
+    };
+    const removeDetailContainer = (index) => {
+        setFormData(prev => ({ ...prev, containers: (prev.containers || []).filter((_, i) => i !== index) }));
+        setDetailsDirty(true);
+    };
+    const updatePaymentTerm = (index, value) => {
+        setPrintOptions(prev => {
+            const list = [...(prev.paymentTerms || [])];
+            list[index] = value;
+            return { ...prev, paymentTerms: list };
+        });
+        setFormData(prev => {
+            const list = [...(prev.invoicePaymentTerms || [])];
+            list[index] = value;
+            return { ...prev, invoicePaymentTerms: list };
+        });
+        setDetailsDirty(true);
+    };
+    const addPaymentTerm = () => {
+        setPrintOptions(prev => ({ ...prev, paymentTerms: [...(prev.paymentTerms || []), ''] }));
+        setFormData(prev => ({ ...prev, invoicePaymentTerms: [...(prev.invoicePaymentTerms || []), ''] }));
+        setDetailsDirty(true);
+    };
+    const removePaymentTerm = (index) => {
+        setPrintOptions(prev => ({ ...prev, paymentTerms: (prev.paymentTerms || []).filter((_, i) => i !== index) }));
+        setFormData(prev => ({ ...prev, invoicePaymentTerms: (prev.invoicePaymentTerms || []).filter((_, i) => i !== index) }));
+        setDetailsDirty(true);
+    };
+
+    const buildDocumentData = () => ({
+        ...formData,
+        type: voucherType,
+        invoiceNo: formData.refNo || 'DRAFT',
+        partyName: parties.find(p => p.id === formData.partyId)?.name || 'Unknown',
+        partyAddress: parties.find(p => p.id === formData.partyId)?.address || '',
+        partyTrn: parties.find(p => p.id === formData.partyId)?.trn || '',
+        items: items.map(i => ({
+            ...i,
+            productName: products.find(p => p.id === i.productId)?.name || 'Unknown'
+        })),
+        ...totals,
+        expensesList: addlExpenses.filter(e => e.expenseId && Number(e.amount) > 0).map(e => ({ name: expenses.find(x => x.id === e.expenseId)?.name || 'Expense', amount: Number(e.amount) })),
+        expenseMode: salesExpenseMode,
+        seller: {
+            name: companyProfile?.name || displayCompanyName || '',
+            address: companyProfile?.address || '',
+            trn: companyProfile?.trn || '',
+            email: companyProfile?.email || '',
+            phone: companyProfile?.phone || ''
+        },
+        printOptions: {
+            headerImage: printOptions.attachHeader ? companyImages.find(img => img.id === printOptions.headerId)?.url : null,
+            stampImage: printOptions.attachStamp ? companyImages.find(img => img.id === printOptions.stampId)?.url : null,
+            signatureImage: printOptions.attachSignature ? companyImages.find(img => img.id === printOptions.signatureId)?.url : null,
+            selectedHeading: printOptions.selectedHeading,
+            stampScale: printOptions.stampScale,
+            documentType: printOptions.documentType,
+            showExpenses: printOptions.showExpenses,
+            documentDetails: documentDetailsPayload()
+        },
+        hbzOptions
+    });
+
+    const getEnabledDocConfigs = () => (companyProfile?.rules?.docConfigs || [
+        { id: 'invoice', templateId: 'invoice', name: 'Tax Invoice', enabled: true },
+        { id: 'packing_list', templateId: 'packing_list', name: 'Packing List', enabled: true },
+        { id: 'bill_of_exchange', templateId: 'bill_of_exchange', name: 'Bill of Exchange', enabled: true },
+        { id: 'bank_application', templateId: 'bank_application', name: 'HBZ Bank Covering Letter', enabled: true }
+    ]).filter(d => d.enabled);
+
+    const renderDocumentDoc = async () => {
+        const rawData = buildDocumentData();
+        if (printOptions.generateMode === 'all') {
+            let combinedDoc = null;
+            for (const config of getEnabledDocConfigs()) {
+                const configData = {
+                    ...rawData,
+                    printOptions: { ...rawData.printOptions, documentType: config.templateId, selectedHeading: config.name.toUpperCase() }
+                };
+                if (config.templateId === 'invoice') combinedDoc = await generateInvoicePDF(configData, 'return', combinedDoc);
+                else if (config.templateId === 'packing_list') combinedDoc = await generatePackingListPDF(configData, 'return', combinedDoc);
+                else if (config.templateId === 'bill_of_exchange') combinedDoc = await generateBillOfExchangePDF(configData, 'return', combinedDoc);
+                else if (config.templateId === 'bank_application') combinedDoc = await generateBankApplicationPDF(configData, 'return', combinedDoc);
+                else if (config.templateId === 'export_invoice') combinedDoc = await generateExportInvoicePDF(configData, 'return', combinedDoc);
+            }
+            return combinedDoc;
+        }
+        if (printOptions.documentType === 'packing_list') return await generatePackingListPDF(rawData, 'return');
+        if (printOptions.documentType === 'bill_of_exchange') return await generateBillOfExchangePDF(rawData, 'return');
+        if (printOptions.documentType === 'bank_application') return await generateBankApplicationPDF(rawData, 'return');
+        if (printOptions.documentType === 'export_invoice') return await generateExportInvoicePDF(rawData, 'return');
+        return await generateInvoicePDF(rawData, 'return');
+    };
+
+    useEffect(() => {
+        if (!isOpen || !showInvoiceOptions) {
+            setDocPreviewLoading(false);
+            setDocPreviewError('');
+            if (docPreviewUrlRef.current) replaceDocPreviewUrl('');
+            return;
+        }
+        let cancelled = false;
+        setDocPreviewLoading(true);
+        // "All Enabled Docs" builds up to 5 PDFs in one pass, so give a little more time
+        // for the user to finish toggling before doing the heavy synchronous work.
+        const previewDebounceMs = printOptions.generateMode === 'all' ? 900 : 400;
+        const timer = setTimeout(async () => {
+            try {
+                const doc = await renderDocumentDoc();
+                if (cancelled) return;
+                if (!doc) {
+                    setDocPreviewError('Nothing to preview');
+                    return;
+                }
+                replaceDocPreviewUrl(doc.output('bloburl'));
+                setDocPreviewError('');
+                setDetailsDirty(false);
+            } catch (err) {
+                if (!cancelled) {
+                    console.error('Live document preview failed', err);
+                    setDocPreviewError(err?.message || 'Preview failed');
+                }
+            } finally {
+                if (!cancelled) setDocPreviewLoading(false);
+            }
+        }, previewDebounceMs);
+        return () => { cancelled = true; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isOpen, showInvoiceOptions, docPreviewNonce,
+        printOptions.attachHeader, printOptions.headerId,
+        printOptions.attachStamp, printOptions.stampId, printOptions.stampScale,
+        printOptions.attachSignature, printOptions.signatureId,
+        printOptions.selectedHeading, printOptions.documentType,
+        printOptions.showExpenses, printOptions.addExpenseToTotal,
+        printOptions.generateMode,
+        items, totals, addlExpenses, salesExpenseMode, hbzOptions,
+        companyImages, companyProfile, parties, products, expenses, voucherType]);
+
+    useEffect(() => () => {
+        if (docPreviewUrlRef.current && docPreviewUrlRef.current.startsWith('blob:')) {
+            try { URL.revokeObjectURL(docPreviewUrlRef.current); } catch { /* ignore */ }
+        }
+    }, []);
 
     // 🩹 LIVE REPAIR — purchase voucher, expenses NOT payable on this voucher.
     // If a line amount still contains its share of the additional expenses
@@ -21261,30 +21540,366 @@ const InvoiceModal = (props) => {
                 {/* ✅ INVOICE GENERATION OPTIONS MODAL (NEW) - ADDED SCROLLBAR */}
                 {
                     showInvoiceOptions && (
-                        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[10000]" onClick={() => setShowInvoiceOptions(false)}>
-                            <div className="bg-white rounded-2xl shadow-2xl p-6 w-[480px] max-h-[85vh] overflow-y-auto custom-scrollbar animate-in zoom-in-95" onClick={e => e.stopPropagation()}>
-                                <h3 className="text-xl font-bold text-slate-800 mb-1 text-center">Generate Documents</h3>
-                                <p className="text-xs text-slate-500 text-center mb-6">Select document and format</p>
+                        <div className="fixed inset-0 bg-black/60 z-[10000] flex flex-col md:flex-row" onClick={() => setShowInvoiceOptions(false)}>
+                            <div className="bg-white w-full md:w-[420px] lg:w-[460px] shrink-0 h-[52vh] md:h-full flex flex-col overflow-hidden animate-in slide-in-from-left-4" onClick={e => e.stopPropagation()}>
+                                <div className="relative shrink-0 border-b border-slate-200 px-4 md:px-6 py-3">
+                                    <button type="button" onClick={() => setShowInvoiceOptions(false)} className="absolute right-0 top-1/2 -translate-y-1/2 p-1.5 rounded-lg bg-slate-100 text-slate-500 hover:bg-slate-200" title="Close"><X size={16} /></button>
+                                    <h3 className="text-lg md:text-xl font-bold text-slate-800 mb-1 text-center pr-8">Generate Documents</h3>
+                                    <p className="text-xs text-slate-500 text-center pr-8">Select document and format — preview updates live</p>
+                                </div>
 
+                                <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-4 md:px-6 py-4">
                                 <div className="space-y-4">
                                     {/* Selection Mode Toggle */}
                                     <div className="flex bg-slate-100 p-1 rounded-xl gap-1 mb-2">
-                                        <button
-                                            className={`flex-1 py-1.5 text-[10px] font-bold rounded-lg transition-all ${printOptions.generateMode === 'single' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500'}`}
-                                            onClick={() => setPrintOptions({ ...printOptions, generateMode: 'single' })}
-                                        >
-                                            Single Document
-                                        </button>
-                                        <button
-                                            className={`flex-1 py-1.5 text-[10px] font-bold rounded-lg transition-all ${printOptions.generateMode === 'all' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500'}`}
-                                            onClick={() => setPrintOptions({ ...printOptions, generateMode: 'all' })}
-                                        >
-                                            All Enabled Docs
-                                        </button>
+                                        {[
+                                            { id: 'details', label: 'Edit All Details' },
+                                            { id: 'single', label: 'Single Document' },
+                                            { id: 'all', label: 'All Enabled Docs' }
+                                        ].map(tab => (
+                                            <button
+                                                key={tab.id}
+                                                type="button"
+                                                className={`flex-1 py-1.5 text-[9px] md:text-[10px] font-bold rounded-lg transition-all ${printOptions.generateMode === tab.id ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500'}`}
+                                                onClick={() => {
+                                                    setPrintOptions({ ...printOptions, generateMode: tab.id });
+                                                    if (tab.id !== 'details') setDocPreviewNonce(n => n + 1);
+                                                }}
+                                            >
+                                                {tab.label}
+                                            </button>
+                                        ))}
                                     </div>
 
+                                    {/* EDIT ALL DETAILS */}
+                                    {printOptions.generateMode === 'details' && (
+                                        <>
+                                        <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3 space-y-3" onInput={() => setDetailsDirty(true)} onClick={() => setDetailsDirty(true)}>
+                                            <div className="flex items-center justify-between border-b border-blue-100 pb-1">
+                                                <span className="text-[10px] font-black uppercase tracking-widest text-[#2b5797]">Invoice Details</span>
+                                                <span className="text-[8px] font-bold text-blue-400 uppercase">Live in preview</span>
+                                            </div>
+
+                                            {/* Transport */}
+                                            <div>
+                                                <label className="text-[10px] font-bold text-slate-600">Transport</label>
+                                                <div className="grid grid-cols-2 gap-1 mt-1 rounded-lg bg-white p-1 border border-blue-200">
+                                                    {[{ id: 'vehicle', label: 'Vehicle' }, { id: 'vessel', label: 'Vessel' }].map(m => (
+                                                        <button
+                                                            key={m.id}
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setPrintOptions({ ...printOptions, transportMode: m.id });
+                                                                setFormData(prev => ({ ...prev, transportMode: m.id }));
+                                                            }}
+                                                            className={`py-1.5 rounded-md text-[10px] font-black uppercase transition-colors ${printOptions.transportMode === m.id ? 'bg-[#2b5797] text-white' : 'text-slate-500 hover:bg-blue-50'}`}
+                                                        >
+                                                            {m.label}
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            </div>
+
+                                            {printOptions.transportMode === 'vessel' ? (
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    <div>
+                                                        <label className="text-[10px] font-bold text-slate-600">Vessel Name</label>
+                                                        <input
+                                                            type="text"
+                                                            className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                            placeholder="Vessel name"
+                                                            value={printOptions.vesselName}
+                                                            onChange={e => {
+                                                                const v = e.target.value;
+                                                                setPrintOptions(prev => ({ ...prev, vesselName: v }));
+                                                                setFormData(prev => ({ ...prev, vesselName: v }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-[10px] font-bold text-slate-600">Voyage Number</label>
+                                                        <input
+                                                            type="text"
+                                                            className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                            placeholder="Voyage no."
+                                                            value={printOptions.voyageNo}
+                                                            onChange={e => {
+                                                                const v = e.target.value;
+                                                                setPrintOptions(prev => ({ ...prev, voyageNo: v }));
+                                                                setFormData(prev => ({ ...prev, voyageNo: v }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    <div>
+                                                        <label className="text-[10px] font-bold text-slate-600">Vehicle Number</label>
+                                                        <input
+                                                            type="text"
+                                                            className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                            placeholder="e.g. DXB 12345"
+                                                            value={printOptions.vehicleNo}
+                                                            onChange={e => {
+                                                                const v = e.target.value;
+                                                                setPrintOptions(prev => ({ ...prev, vehicleNo: v }));
+                                                                setFormData(prev => ({ ...prev, vehicleNo: v }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-[10px] font-bold text-slate-600">Driver Name</label>
+                                                        <input
+                                                            type="text"
+                                                            className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold"
+                                                            placeholder="Driver name"
+                                                            value={printOptions.driverName}
+                                                            onChange={e => {
+                                                                const v = e.target.value;
+                                                                setPrintOptions(prev => ({ ...prev, driverName: v }));
+                                                                setFormData(prev => ({ ...prev, driverName: v }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            <div className="grid grid-cols-2 gap-2">
+                                                <div>
+                                                    <label className="text-[10px] font-bold text-slate-600">P.O / S.O No.</label>
+                                                    <input
+                                                        type="text"
+                                                        className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                        placeholder="P.O / S.O number"
+                                                        value={printOptions.poNo}
+                                                        onChange={e => {
+                                                            const v = e.target.value;
+                                                            setPrintOptions(prev => ({ ...prev, poNo: v }));
+                                                            setFormData(prev => ({ ...prev, otherRef: v }));
+                                                        }}
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="text-[10px] font-bold text-slate-600">P.O Date</label>
+                                                    <input
+                                                        type="date"
+                                                        className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold"
+                                                        value={printOptions.poDate}
+                                                        onChange={e => {
+                                                            const v = e.target.value;
+                                                            setPrintOptions(prev => ({ ...prev, poDate: v }));
+                                                            setFormData(prev => ({ ...prev, poDate: v }));
+                                                        }}
+                                                    />
+                                                </div>
+                                            </div>
+
+                                            <div className="grid grid-cols-2 gap-2">
+                                                <div>
+                                                    <label className="text-[10px] font-bold text-slate-600">Loading From</label>
+                                                    <input
+                                                        type="text"
+                                                        className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                        placeholder="Port / warehouse / place"
+                                                        value={printOptions.loadingFrom}
+                                                        onChange={e => {
+                                                            const v = e.target.value;
+                                                            setPrintOptions(prev => ({ ...prev, loadingFrom: v }));
+                                                            setFormData(prev => ({ ...prev, portOfLoading: v }));
+                                                        }}
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="text-[10px] font-bold text-slate-600">Final Destination</label>
+                                                    <input
+                                                        type="text"
+                                                        className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                        placeholder="e.g. JEBEL ALI, DUBAI"
+                                                        value={printOptions.finalDestination}
+                                                        onChange={e => {
+                                                            const v = e.target.value;
+                                                            setPrintOptions(prev => ({ ...prev, finalDestination: v }));
+                                                            setFormData(prev => ({ ...prev, finalDestination: v }));
+                                                        }}
+                                                    />
+                                                </div>
+                                            </div>
+
+                                            {/* Notify Party (manual — not fetched from the sales voucher) */}
+                                            <div className="grid grid-cols-2 gap-2">
+                                                <div>
+                                                    <label className="text-[10px] font-bold text-slate-600">Notify Party</label>
+                                                    <input
+                                                        type="text"
+                                                        className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                        placeholder="Notify party name"
+                                                        value={printOptions.notifyPartyName}
+                                                        onChange={e => {
+                                                            const v = e.target.value;
+                                                            setPrintOptions(prev => ({ ...prev, notifyPartyName: v }));
+                                                            setFormData(prev => ({ ...prev, notifyPartyName: v }));
+                                                        }}
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="text-[10px] font-bold text-slate-600">Country of Origin</label>
+                                                    <input
+                                                        type="text"
+                                                        className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                        placeholder="e.g. U.A.E"
+                                                        value={printOptions.countryOfOrigin}
+                                                        onChange={e => {
+                                                            const v = e.target.value;
+                                                            setPrintOptions(prev => ({ ...prev, countryOfOrigin: v }));
+                                                            setFormData(prev => ({ ...prev, countryOfOrigin: v }));
+                                                        }}
+                                                    />
+                                                </div>
+                                            </div>
+                                            <div>
+                                                <label className="text-[10px] font-bold text-slate-600">Notify Party Address</label>
+                                                <textarea
+                                                    rows={2}
+                                                    className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold resize-none"
+                                                    placeholder="Notify party address"
+                                                    value={printOptions.notifyPartyAddress}
+                                                    onChange={e => {
+                                                        const v = e.target.value;
+                                                        setPrintOptions(prev => ({ ...prev, notifyPartyAddress: v }));
+                                                        setFormData(prev => ({ ...prev, notifyPartyAddress: v }));
+                                                    }}
+                                                />
+                                            </div>
+
+                                            <div>
+                                                <label className="text-[10px] font-bold text-slate-600">Packing Type</label>
+                                                <div className="grid grid-cols-2 gap-1 mt-1">
+                                                    {[
+                                                        { id: 'loose', label: 'Loose' },
+                                                        { id: 'pallets', label: 'Pallets' },
+                                                        { id: 'bags', label: 'Bags' },
+                                                        { id: 'manual', label: 'Manual' }
+                                                    ].map(p => (
+                                                        <button
+                                                            key={p.id}
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setPrintOptions({ ...printOptions, packingType: p.id });
+                                                                setFormData(prev => ({ ...prev, invoicePackingType: p.id }));
+                                                            }}
+                                                            className={`py-1.5 rounded-md text-[10px] font-black uppercase border transition-colors ${printOptions.packingType === p.id ? 'bg-[#2b5797] text-white border-[#1e3e6d]' : 'bg-white text-slate-600 border-blue-200 hover:bg-blue-50'}`}
+                                                        >
+                                                            {p.label}
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                                {printOptions.packingType === 'bags' && (
+                                                    <div className="mt-2">
+                                                        <label className="text-[10px] font-bold text-slate-600">No. of Bags</label>
+                                                        <input
+                                                            type="number"
+                                                            min="0"
+                                                            className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold"
+                                                            placeholder="e.g. 24"
+                                                            value={printOptions.packingBagsQty}
+                                                            onChange={e => {
+                                                                const v = e.target.value;
+                                                                setPrintOptions(prev => ({ ...prev, packingBagsQty: v }));
+                                                                setFormData(prev => ({ ...prev, invoicePackingBagsQty: v }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                )}
+                                                {printOptions.packingType === 'pallets' && (
+                                                    <div className="mt-2">
+                                                        <label className="text-[10px] font-bold text-slate-600">No. of Pallets</label>
+                                                        <input
+                                                            type="number"
+                                                            min="0"
+                                                            className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold"
+                                                            placeholder="e.g. 12"
+                                                            value={printOptions.packingPalletsQty}
+                                                            onChange={e => {
+                                                                const v = e.target.value;
+                                                                setPrintOptions(prev => ({ ...prev, packingPalletsQty: v }));
+                                                                setFormData(prev => ({ ...prev, invoicePackingPalletsQty: v }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                )}
+                                                {printOptions.packingType === 'manual' && (
+                                                    <div className="mt-2">
+                                                        <label className="text-[10px] font-bold text-slate-600">Packing Description</label>
+                                                        <input
+                                                            type="text"
+                                                            className="w-full mt-0.5 p-2 border border-blue-200 rounded-lg text-xs font-bold uppercase"
+                                                            placeholder="e.g. 12 PALLETS WRAPPED"
+                                                            value={printOptions.packingManualText}
+                                                            onChange={e => {
+                                                                const v = e.target.value;
+                                                                setPrintOptions(prev => ({ ...prev, packingManualText: v }));
+                                                                setFormData(prev => ({ ...prev, invoicePackingManualText: v }));
+                                                            }}
+                                                        />
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            {/* Container Details */}
+                                            <div className="pt-1 border-t border-blue-100">
+                                                <button type="button" onClick={() => setShowAllDetailsContainers(v => !v)} className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg border border-blue-200 bg-white text-[10px] font-black uppercase text-[#2b5797]">
+                                                    <span>Container Details</span>
+                                                    <span className="text-[9px]">{showAllDetailsContainers ? '▲' : '▼'}</span>
+                                                </button>
+                                                {showAllDetailsContainers && (
+                                                    <div className="mt-2 space-y-2">
+                                                        {(formData.containers || []).length === 0 && (
+                                                            <div className="text-[9px] font-semibold text-slate-400">No containers yet.</div>
+                                                        )}
+                                                        {(formData.containers || []).map((c, idx) => (
+                                                            <div key={c.id || idx} className="grid grid-cols-[62px_1fr_1fr_20px] gap-1 items-center">
+                                                                <select value={c.size || ''} onChange={e => updateDetailContainer(idx, { size: e.target.value })} className="p-1.5 border border-blue-200 rounded-lg text-[10px] font-bold bg-white">
+                                                                    <option value="">Size</option>
+                                                                    <option value="20">20 FT</option>
+                                                                    <option value="40">40 FT</option>
+                                                                </select>
+                                                                <input value={c.containerNo || ''} onChange={e => updateDetailContainer(idx, { containerNo: e.target.value })} placeholder="Container No." className="p-1.5 border border-blue-200 rounded-lg text-[10px] font-bold uppercase" />
+                                                                <input value={c.sealNo || ''} onChange={e => updateDetailContainer(idx, { sealNo: e.target.value })} placeholder="Seal No." className="p-1.5 border border-blue-200 rounded-lg text-[10px] font-bold uppercase" />
+                                                                <button type="button" onClick={() => removeDetailContainer(idx)} className="text-red-400 hover:text-red-600 text-xs">✕</button>
+                                                            </div>
+                                                        ))}
+                                                        <button type="button" onClick={addDetailContainer} className="w-full py-1.5 rounded-lg border border-dashed border-blue-300 bg-white text-[10px] font-black uppercase text-[#2b5797]">+ Add More Containers</button>
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            {/* Payment Terms */}
+                                            <div className="pt-1 border-t border-blue-100">
+                                                <label className="text-[10px] font-bold text-slate-600">Payment Terms</label>
+                                                <div className="mt-1 space-y-1.5">
+                                                    {(printOptions.paymentTerms || []).map((t, idx) => (
+                                                        <div key={idx} className="flex items-center gap-1">
+                                                            <span className="w-3 text-[9px] font-black text-slate-400">{idx + 1}.</span>
+                                                            <input value={t} onChange={e => updatePaymentTerm(idx, e.target.value)} placeholder="e.g. 50% advance, balance on delivery" className="flex-1 p-1.5 border border-blue-200 rounded-lg text-[10px] font-bold" />
+                                                            <button type="button" onClick={() => removePaymentTerm(idx)} className="px-1 text-red-400 hover:text-red-600 text-xs">✕</button>
+                                                        </div>
+                                                    ))}
+                                                    <button type="button" onClick={addPaymentTerm} className="w-full py-1.5 rounded-lg border border-dashed border-blue-300 bg-white text-[10px] font-black uppercase text-[#2b5797]">+ Add More Terms</button>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        <div className="space-y-1">
+                                            <button type="button" onClick={() => setDocPreviewNonce(n => n + 1)} className="w-full py-2 rounded-lg bg-[#2b5797] hover:bg-[#244c84] text-white text-[11px] font-black uppercase tracking-wide flex items-center justify-center gap-2">
+                                                <Eye size={14} /> Update Preview {detailsDirty ? '•' : ''}
+                                            </button>
+                                            <p className="text-[9px] font-semibold text-slate-500 text-center">Edits here apply to the preview when you click Update Preview.</p>
+                                        </div>
+                                        </>
+                                    )}
+
                                     {/* Document Type Selection */}
-                                    {printOptions.generateMode === 'single' ? (
+                                    {printOptions.generateMode === 'single' && (
                                         <div className="flex bg-slate-100 p-1 rounded-xl gap-1 overflow-x-auto no-scrollbar">
                                             {(companyProfile?.rules?.docConfigs || [
                                                 { id: 'invoice', templateId: 'invoice', name: voucherType === 'purchase' ? 'Purchase Bill' : 'Invoice', enabled: true },
@@ -21302,7 +21917,9 @@ const InvoiceModal = (props) => {
                                                 </button>
                                             ))}
                                         </div>
-                                    ) : (
+                                    )}
+
+                                    {printOptions.generateMode === 'all' && (
                                         <div className="bg-blue-50 border border-blue-100 rounded-xl p-3 text-center">
                                             <p className="text-[10px] font-bold text-blue-600 italic">
                                                 Will generate all enabled documents from 'Rules' in one PDF.
@@ -21561,7 +22178,10 @@ const InvoiceModal = (props) => {
                                             </div>
                                         )}
                                     </div>
+                                </div>
+                                </div>
 
+                                <div className="shrink-0 border-t border-slate-200 bg-white px-4 md:px-6 py-3 space-y-2">
                                     <button
                                         onClick={async () => {
                                             const rawData = {
@@ -21592,7 +22212,8 @@ const InvoiceModal = (props) => {
                                                     selectedHeading: printOptions.selectedHeading,
                                                     stampScale: printOptions.stampScale,
                                                     documentType: printOptions.documentType,
-                                                    showExpenses: printOptions.showExpenses
+                                                    showExpenses: printOptions.showExpenses,
+                                                    documentDetails: documentDetailsPayload()
                                                 },
                                                 hbzOptions // ✅ PASS HBZ OPTIONS
                                             };
@@ -21631,7 +22252,6 @@ const InvoiceModal = (props) => {
                                                     generateInvoicePDF(rawData, 'preview');
                                                 }
                                             }
-                                            setShowInvoiceOptions(false);
                                         }}
                                         className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-xl flex items-center justify-center gap-3 transition-colors text-sm"
                                     >
@@ -21667,7 +22287,8 @@ const InvoiceModal = (props) => {
                                                     selectedHeading: printOptions.selectedHeading,
                                                     stampScale: printOptions.stampScale,
                                                     documentType: printOptions.documentType,
-                                                    showExpenses: printOptions.showExpenses
+                                                    showExpenses: printOptions.showExpenses,
+                                                    documentDetails: documentDetailsPayload()
                                                 },
                                                 hbzOptions // ✅ PASS HBZ OPTIONS
                                             };
@@ -21706,7 +22327,6 @@ const InvoiceModal = (props) => {
                                                     generateInvoicePDF(rawData);
                                                 }
                                             }
-                                            setShowInvoiceOptions(false);
                                         }}
                                         className="w-full bg-red-600 hover:bg-red-700 text-white font-bold py-3 rounded-xl flex items-center justify-center gap-3 transition-colors text-sm"
                                     >
@@ -21734,17 +22354,67 @@ const InvoiceModal = (props) => {
                                                 }
                                             };
                                             downloadInvoiceExcel(rawData);
-                                            setShowInvoiceOptions(false);
                                         }}
                                         className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 rounded-xl flex items-center justify-center gap-3 transition-colors text-sm"
                                     >
                                         <FileSpreadsheet size={20} /> Download Excel
                                     </button>
+                                    <button onClick={() => setShowInvoiceOptions(false)} className="w-full text-center text-slate-400 text-xs mt-1 hover:text-slate-600 py-1.5">
+                                        Close
+                                    </button>
                                 </div>
+                            </div>
 
-                                <button onClick={() => setShowInvoiceOptions(false)} className="w-full text-center text-slate-400 text-xs mt-4 hover:text-slate-600 py-2">
-                                    Cancel
-                                </button>
+                            {/* RIGHT — LIVE INVOICE PREVIEW */}
+                            <div className="flex-1 min-h-0 bg-slate-200 flex flex-col" onClick={e => e.stopPropagation()}>
+                                <div className="shrink-0 flex items-center justify-between gap-2 border-b border-slate-300 bg-white px-3 py-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                        <span className="text-[11px] font-black uppercase tracking-widest text-[#1e3264]">Live Preview</span>
+                                        <span className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase ${(docPreviewLoading || detailsDirty) ? 'bg-amber-100 text-amber-700' : docPreviewError ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}`}>
+                                            {docPreviewLoading ? 'Updating...' : detailsDirty ? 'Pending update' : docPreviewError ? 'Error' : 'Ready'}
+                                        </span>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        {detailsDirty && !docPreviewLoading && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setDocPreviewNonce(n => n + 1)}
+                                                className="px-2 py-1 text-[9px] font-black uppercase rounded border border-amber-400 bg-amber-50 text-amber-700 hover:bg-amber-100"
+                                            >
+                                                Update Preview
+                                            </button>
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={() => { if (docPreviewUrl) window.open(docPreviewUrl, '_blank'); }}
+                                            disabled={!docPreviewUrl}
+                                            className="px-2 py-1 text-[9px] font-black uppercase rounded border border-blue-300 bg-white text-[#2b5797] hover:bg-blue-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                                        >
+                                            Open in new tab
+                                        </button>
+                                        <button type="button" onClick={() => setShowInvoiceOptions(false)} className="p-1.5 rounded hover:bg-slate-100 text-slate-500" title="Close"><X size={16} /></button>
+                                    </div>
+                                </div>
+                                <div className="relative flex-1 min-h-0 bg-slate-300">
+                                    {docPreviewUrl ? (
+                                        <iframe
+                                            key={docPreviewUrl}
+                                            title="Document preview"
+                                            src={docPreviewUrl}
+                                            className="absolute inset-0 h-full w-full bg-white"
+                                        />
+                                    ) : (
+                                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-slate-500">
+                                            <Eye size={34} />
+                                            <span className="text-[10px] font-black uppercase tracking-widest">{docPreviewError || 'Preparing preview...'}</span>
+                                        </div>
+                                    )}
+                                    {docPreviewLoading && docPreviewUrl && (
+                                        <div className="absolute inset-0 bg-white/40 flex items-center justify-center pointer-events-none">
+                                            <div className="w-9 h-9 border-4 border-[#2b5797] border-t-transparent rounded-full animate-spin"></div>
+                                        </div>
+                                    )}
+                                </div>
                             </div>
                         </div>
                     )
@@ -24453,13 +25123,16 @@ const StockJournalModal = (props) => {
 
                         const rbDocId = snap.docs[0].id;
                         const rbRef = doc(db, 'reusable_jumbo_bags', rbDocId);
-                        
+                        // The local Firestore shim has no arrayUnion/increment, so merge from the snapshot.
+                        const rbData = snap.docs[0].data() || {};
+                        const prevUsage = Array.isArray(rbData.usageHistory) ? rbData.usageHistory : [];
+
                         await updateDoc(rbRef, {
-                            usageHistory: arrayUnion(usageEntry),
+                            usageHistory: [...prevUsage, usageEntry],
                             lastUsedDate: date || '',
                             lastUsedRefNo: refNo || '',
-                            totalRefillWeight: increment(totalQty),
-                            refillCount: increment(rows.length),
+                            totalRefillWeight: Number(rbData.totalRefillWeight || 0) + totalQty,
+                            refillCount: Number(rbData.refillCount || 0) + rows.length,
                             updatedAt: serverTimestamp()
                         });
                     } catch (e) {

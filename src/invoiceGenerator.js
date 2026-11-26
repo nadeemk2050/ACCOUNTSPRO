@@ -104,13 +104,14 @@ function convertNumberToWords(amount) {
     return outcome;
 }
 
-// Helper to pre-load image and return as Base64/Image
+// Cache decoded images so repeated live-preview renders do not re-fetch/re-decode
+// the same header/stamp/signature every time.
+const __imageCache = new Map();
 const loadImage = (url) => {
-    return new Promise((resolve, reject) => {
-        if (!url) {
-            reject(new Error("No URL provided"));
-            return;
-        }
+    if (!url) return Promise.reject(new Error("No URL provided"));
+    const cached = __imageCache.get(url);
+    if (cached) return cached;
+    const promise = new Promise((resolve, reject) => {
         const img = new Image();
         img.crossOrigin = "anonymous"; // Case-sensitive "anonymous"
 
@@ -130,6 +131,9 @@ const loadImage = (url) => {
         };
         img.src = url;
     });
+    __imageCache.set(url, promise);
+    promise.catch(() => { if (__imageCache.get(url) === promise) __imageCache.delete(url); });
+    return promise;
 };
 
 export const generateInvoicePDF = async (data, action = 'download', existingDoc = null) => {
@@ -144,6 +148,14 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
 
     const colorBlack = [0, 0, 0];
     const printOptions = data.printOptions || {};
+    // "Edit All Details" payload (transport, P.O, loading point, packing type)
+    const dd = printOptions.documentDetails || {};
+    const transportMode = dd.transportMode === 'vessel' ? 'vessel' : 'vehicle';
+    let packingLabel = '';
+    if (dd.packingType === 'pallets') packingLabel = dd.packingPalletsQty ? `${dd.packingPalletsQty} PALLETS` : 'PALLETS';
+    else if (dd.packingType === 'bags') packingLabel = dd.packingBagsQty ? `${dd.packingBagsQty} BAGS` : 'BAGS';
+    else if (dd.packingType === 'manual') packingLabel = String(dd.packingManualText || '').toUpperCase();
+    else if (dd.packingType === 'loose') packingLabel = 'LOOSE';
 
     try {
         // --- 1. TITLE & HEADER IMAGE ---
@@ -212,25 +224,27 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
         doc.line(margin, y, midX, y);
         doc.setFont("helvetica", "bold");
         doc.text(isPurchase ? "Supplier / Party" : "Consignee", margin + 1, y + 3);
-        const consY = y + 7;
+        const consY = y + 12;
         doc.setFontSize(9);
         doc.text(data.partyName || "CASH CUSTOMER", margin + 2, consY);
         doc.setFont("helvetica", "normal");
         doc.setFontSize(8);
-        doc.text(data.partyAddress || "U.A.E", margin + 2, consY + 4, { maxWidth: 90 });
-        doc.text(`TRN: ${data.partyTrn || '-'}`, margin + 2, consY + 12);
+        doc.text(data.partyAddress || "U.A.E", margin + 2, consY + 5, { maxWidth: 90 });
+        doc.text(`TRN: ${data.partyTrn || '-'}`, margin + 2, consY + 11);
 
         y += 25;
         doc.line(margin, y, midX, y);
         doc.setFont("helvetica", "bold");
-        doc.text("Buyer", margin + 1, y + 3);
-        const buyY = y + 7;
+        doc.text(isPurchase ? "Buyer" : "Notify Party", margin + 1, y + 3);
+        const buyY = y + 12;
+        const notifyName = isPurchase ? (data.partyName || "CASH CUSTOMER") : (dd.notifyPartyName || data.notifyPartyName || "");
+        const notifyAddr = isPurchase ? (data.partyAddress || "U.A.E") : (dd.notifyPartyAddress || data.notifyPartyAddress || "");
         doc.setFontSize(9);
-        doc.text(data.partyName || "CASH CUSTOMER", margin + 2, buyY);
+        doc.text(notifyName || "-", margin + 2, buyY);
         doc.setFont("helvetica", "normal");
         doc.setFontSize(8);
-        doc.text(data.partyAddress || "U.A.E", margin + 2, buyY + 4, { maxWidth: 90 });
-        doc.text(`TRN: ${data.partyTrn || '-'}`, margin + 2, buyY + 12);
+        if (notifyAddr) doc.text(notifyAddr, margin + 2, buyY + 5, { maxWidth: 90 });
+        if (isPurchase) doc.text(`TRN: ${data.partyTrn || '-'}`, margin + 2, buyY + 11);
 
         // --- RIGHT COLUMN ---
         let ry = startY;
@@ -244,12 +258,20 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
         drawFieldBox(doc, rX2, ry, halfRW, rowH, "Date", formatDate(data.date));
         ry += rowH;
 
-        drawFieldBox(doc, rX1, ry, halfRW, rowH, "Delivery Note", data.otherRef || "-");
-        drawFieldBox(doc, rX2, ry, halfRW, rowH, "Delivery Note Date", formatDate(data.date));
+        drawFieldBox(doc, rX1, ry, halfRW, rowH, isPurchase ? "Delivery Note" : "P.O / S.O No.", isPurchase ? (data.otherRef || ' ') : (dd.poNo || data.otherRef || ' '));
+        drawFieldBox(doc, rX2, ry, halfRW, rowH, isPurchase ? "Delivery Note Date" : "P.O Date", isPurchase ? formatDate(data.date) : (dd.poDate ? formatDate(dd.poDate) : ' '));
         ry += rowH;
 
-        drawFieldBox(doc, rX1, ry, halfRW, rowH, "Vehicle No.", data.vehicleNo || "-");
-        drawFieldBox(doc, rX2, ry, halfRW, rowH, isPurchase ? "Voucher Date" : "Dated", formatDate(data.date));
+        if (isPurchase) {
+            drawFieldBox(doc, rX1, ry, halfRW, rowH, "Vehicle No.", dd.vehicleNo || data.vehicleNo || ' ');
+            drawFieldBox(doc, rX2, ry, halfRW, rowH, "Voucher Date", formatDate(data.date));
+        } else if (transportMode === 'vessel') {
+            drawFieldBox(doc, rX1, ry, halfRW, rowH, "Vessel Name", dd.vesselName || data.vesselName || ' ');
+            drawFieldBox(doc, rX2, ry, halfRW, rowH, "Voyage No.", dd.voyageNo || data.voyageNo || ' ');
+        } else {
+            drawFieldBox(doc, rX1, ry, halfRW, rowH, "Vehicle No.", dd.vehicleNo || data.vehicleNo || ' ');
+            drawFieldBox(doc, rX2, ry, halfRW, rowH, "Driver Name", dd.driverName || data.driverName || ' ');
+        }
         ry += rowH;
 
         if (isPurchase && data.supplierInvoiceNo) {
@@ -257,26 +279,33 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
             ry += rowH;
         }
 
-        doc.rect(rX1, ry, rightW, rowH * 1.5);
-        doc.setFontSize(9);
-        doc.text(`P NO : ${data.refNo || '-'}`, rX1 + (rightW / 2), ry + (rowH * 0.75), { align: 'center' });
-        ry += (rowH * 1.5);
-
-        drawFieldBox(doc, rX1, ry, halfRW, rowH, "Dispatch Document No.", "");
-        drawFieldBox(doc, rX2, ry, halfRW, rowH, "Delivery Note Date", "");
+        drawFieldBox(doc, rX1, ry, halfRW, rowH, "Loading From", dd.loadingFrom || data.portOfLoading || ' ');
+        drawFieldBox(doc, rX2, ry, halfRW, rowH, "Final Destination", dd.finalDestination || data.finalDestination || ' ');
         ry += rowH;
 
-        const containerTextSimple = (data.containers && data.containers.length > 0)
-            ? data.containers.map(c => c.containerNo).join(', ')
-            : (data.containerNo || "-");
-
-        drawFieldBox(doc, rX1, ry, halfRW, rowH, "Dispatched through", "Container(s): " + containerTextSimple);
-        drawFieldBox(doc, rX2, ry, halfRW, rowH, "Destination", data.destination || "JEBEL ALI, DUBAI");
-        ry += rowH;
-
-        const remainH = (startY + headerHeight) - ry;
-        drawFieldBox(doc, rX1, ry, halfRW, remainH, "Driver Name", data.driverName || "");
-        drawFieldBox(doc, rX2, ry, halfRW, remainH, "Driver Contact", data.driverContact || "");
+        const containerList = (Array.isArray(data.containers) && data.containers.length)
+            ? data.containers.filter(c => c && (c.containerNo || c.sealNo || c.size))
+            : (data.containerNo ? [{ containerNo: data.containerNo, sealNo: data.sealNo }] : []);
+        const boxY = ry;
+        const boxH = (startY + headerHeight) - ry;
+        doc.rect(rX1, boxY, rightW, boxH);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(7);
+        doc.text(`Containers Details (${containerList.length})`, rX1 + 1, boxY + 3);
+        doc.setFont("helvetica", "normal");
+        const containerLines = containerList.map((c, i) => `${i + 1}. ${c.size ? `${c.size} FT | ` : ''}${c.containerNo || '-'}${c.sealNo ? `   SEAL: ${c.sealNo}` : ''}`);
+        if (containerLines.length) {
+            const availH = Math.max(3, boxH - 9);
+            const lineH = Math.max(1.1, Math.min(3.4, availH / containerLines.length));
+            const lineFont = Math.max(3.8, Math.min(8, lineH * 2.0));
+            doc.setFontSize(lineFont);
+            containerLines.forEach((line, i) => {
+                doc.text(line, rX1 + 4, boxY + 7 + (i * lineH), { maxWidth: rightW - 6 });
+            });
+        } else {
+            doc.setFontSize(8);
+            doc.text('-', rX1 + 4, boxY + 8);
+        }
 
         // --- 3. ITEMS TABLE ---
         const tableY = startY + headerHeight + 2;
@@ -296,17 +325,10 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
             body.push(["", "", "", "", "", ""]);
         }
 
-        const packingText = data.packing || (data.bags ? `${data.bags} BAGS` : "LOOSE DETAILS");
+        const packingText = packingLabel || data.packing || (data.bags ? `${data.bags} BAGS` : "LOOSE");
 
-        let containerSealText = "";
-        if (data.containers && data.containers.length > 0) {
-            containerSealText = data.containers.map(c => `CONTAINER: ${c.containerNo || '-'} / SEAL: ${c.sealNo || '-'}`).join('\n');
-        } else {
-            containerSealText = (data.containerNo ? `CONTAINER: ${data.containerNo}` : "") + (data.sealNo ? ` / SEAL: ${data.sealNo}` : "");
-        }
-
-        const originText = data.origin || "COUNTRY OF ORIGIN U.A.E";
-        body.push(["", `${packingText}\n${originText}${containerSealText ? `\n${containerSealText}` : ""}`, "", "", "", ""]);
+        const originText = `COUNTRY OF ORIGIN: ${dd.countryOfOrigin || data.countryOfOrigin || 'U.A.E'}`;
+        body.push(["", `${packingText}\n${originText}`, "", "", "", ""]);
 
         const totalQty = data.items.reduce((s, i) => s + Number(i.quantity || 0), 0);
         const grandTotal = Number(data.grandTotalForeign || 0);
@@ -352,6 +374,11 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
                 if (data.section === 'body' && String(data.row.raw?.[1] || '').startsWith('Add: Expenses')) {
                     data.cell.styles.fontStyle = 'bold';
                 }
+                // Packing type + country of origin row: smaller but bold.
+                if (data.section === 'body' && String(data.row.raw?.[1] || '').includes('COUNTRY OF ORIGIN')) {
+                    data.cell.styles.fontStyle = 'bold';
+                    data.cell.styles.fontSize = Math.max(6, rowFontSize - 1.5);
+                }
             }
         });
 
@@ -367,12 +394,24 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
         doc.setFont("helvetica", "bold");
         doc.setFontSize(8);
         const amtY = finalY + 5;
-        doc.text("Amount Chargeable (inwards)", margin + 2, amtY);
-        doc.text(`${convertNumberToWords(printedTotal)} Only.`, margin + 2, amtY + 5);
-        doc.text("E.&O.E", pageWidth - margin - 2, amtY, { align: 'right' });
+        doc.text("AMOUNT IN WORDS:", margin + 2, amtY);
+        doc.setFont("helvetica", "normal");
+        doc.text(`${convertNumberToWords(printedTotal)} Only.`, margin + 38, amtY, { maxWidth: contentWidth - 40 });
+
+        // Payment Terms (from Edit All Details) — serial numbers, full width, one line each
+        const termsList = (dd.paymentTerms || []).map(t => String(t || '').trim()).filter(Boolean);
+        if (termsList.length) {
+            const termsY = amtY + 7;
+            doc.setFont("helvetica", "bold");
+            doc.text("PAYMENT TERMS:", margin + 2, termsY);
+            doc.setFont("helvetica", "normal");
+            termsList.forEach((t, i) => {
+                doc.text(`${i + 1}. ${t}`, margin + 2, termsY + 4 + (i * 3.5), { maxWidth: contentWidth - 6 });
+            });
+        }
 
         if (data.taxAmount > 0) {
-            const taxTableY = amtY + 15;
+            const taxTableY = amtY + 15 + (termsList.length ? (termsList.length - 1) * 3.5 : 0);
             const taxTableW = 100;
             const taxTableX = pageWidth - margin - taxTableW;
             doc.setLineWidth(0.1);
@@ -393,10 +432,10 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
             doc.line(taxTableX, taxTableY + 18, pageWidth - margin, taxTableY + 18);
         }
 
-        const declY = finalY + 40;
         const bank = data.companyBank || data.bankDetails || {};
         if (bank) {
-            const bankY = declY - 25;
+            const termsExtra = termsList.length ? Math.min(24, Math.max(0, termsList.length - 4) * 3.5) : 0;
+            const bankY = finalY + 36 + termsExtra;
             doc.setFontSize(8);
             doc.text("Bank Details for Payment:", margin + 2, bankY);
             doc.setFont("helvetica", "normal");
@@ -415,26 +454,17 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
             });
         }
 
-        doc.setFont("helvetica", "bold");
-        doc.text("Declaration", margin + 2, declY);
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(7);
-        doc.text("We declare that this invoice shows the actual price of the", margin + 2, declY + 4);
-        doc.text("goods described and that all particulars are true and", margin + 2, declY + 8);
-        doc.text("correct.", margin + 2, declY + 12);
-
         const sigBoxX = midX + 10;
         const sigBoxW = rightW - 10;
-        const sigBoxH = 35;
-        doc.rect(sigBoxX, declY - 2, sigBoxW, sigBoxH);
+        const sigBoxTop = finalY + 38;
         doc.setFont("helvetica", "bold");
         doc.setFontSize(11);
-        doc.text(`FOR ${sellerName}`, sigBoxX + 2, declY + 3);
+        doc.text(`FOR ${sellerName}`, sigBoxX + 2, sigBoxTop + 5);
 
         if (printOptions.signatureImage) {
             try {
                 const img = await loadImage(printOptions.signatureImage);
-                doc.addImage(img, 'PNG', sigBoxX + (sigBoxW / 2) - 15, declY + 5, 30, 15);
+                doc.addImage(img, 'PNG', sigBoxX + (sigBoxW / 2) - 15, sigBoxTop + 7, 30, 15);
             } catch (err) { console.error("Sig Image Error:", err); }
         }
 
@@ -445,15 +475,12 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
                 const scale = Number(printOptions.stampScale) || 1.0;
                 const baseW = 25;
                 const baseH = 20;
-                doc.addImage(img, 'PNG', sigBoxX + 5, declY + 8, baseW * scale, baseH * scale);
+                doc.addImage(img, 'PNG', sigBoxX + 5, sigBoxTop + 10, baseW * scale, baseH * scale);
             } catch (err) { console.error("Stamp Image Error:", err); }
         }
 
         doc.setFont("helvetica", "bold");
-        doc.text("Authorized Signatory", pageWidth - margin - 2, declY + 30, { align: 'right' });
-        doc.setFontSize(6);
-        doc.setFont("helvetica", "normal");
-        doc.text("This is a Computer-Generated Invoice", centerX, pageHeight - 5, { align: 'center' });
+        doc.text("Authorized Signatory", pageWidth - margin - 2, sigBoxTop + 32, { align: 'right' });
 
         // --- DEDICATED PAGE 2: EXPENSE BREAKDOWN SCHEDULE ---
         // Core invoice above stays pristine on page 1; expenses (when requested) always get their own page.
