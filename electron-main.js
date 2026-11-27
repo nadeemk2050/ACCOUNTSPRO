@@ -12,7 +12,8 @@ function createWindow() {
         show: true,
         webPreferences: {
             nodeIntegration: true,
-            contextIsolation: false
+            contextIsolation: false,
+            plugins: true // Chromium's built-in PDF viewer — renders the invoice preview offline
         }
     });
 
