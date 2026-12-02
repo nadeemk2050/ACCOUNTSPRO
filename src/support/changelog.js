@@ -28,6 +28,17 @@ export const CHANGE_KINDS = {
 
 export const CHANGELOG = [
     {
+        version: '2.8.36',
+        date: '2026-12-02',
+        title: 'P&L expenses read debit − credit, plus a new expense report',
+        items: [
+            { kind: 'fix', text: 'Profit & Loss: an indirect expense now shows the period total of DEBIT minus CREDIT, so an expense that is also recovered through sales or a journal does not inflate the operating expenses. The footer is labelled "debit − credit" and shows a Cr balance when the ledger ends in credit.' },
+            { kind: 'fix', text: 'Indirect Expenses Register: the summary balance now counts every voucher - purchase and sales expenses as well as additional expenses - instead of only payments and journals. A ledger recovered through sales shows its true balance, e.g. 18,370.000 Cr instead of -140.' },
+            { kind: 'new', text: 'Clicking an expense in the Indirect Expenses Register opens the new PROFIT & LOSS EXPENSE REPORT: every purchase and sales entry for that expense in the selected period, newest first, with the amount on the debit or credit side. Each row expands to show the other ledgers on that voucher, and the Voucher Ledger button still opens the full ledger.' },
+            { kind: 'improve', text: 'When the selected period has no purchase or sales entry for that expense, the report says "No matches found" and clears the old figures instead of leaving stale numbers on screen.' }
+        ]
+    },
+    {
         version: '2.8.35',
         date: '2026-12-02',
         title: 'Sales register shows the net sales value and the net rate',

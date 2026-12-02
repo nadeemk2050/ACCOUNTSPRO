@@ -6879,6 +6879,8 @@ export default function App() {
     const [currentRole, setCurrentRole] = useState(null); // role (owner, data_entry_1, etc)
     const [loading, setLoading] = useState(true);
     const [activeModal, setActiveModal] = useState(null);
+    // { id, name } of the indirect expense ledger whose P&L expense report is open
+    const [expensePnlTarget, setExpensePnlTarget] = useState(null);
     const [importXmlOnly, setImportXmlOnly] = useState(false); // XML tab opens importers without the Excel/CSV option
     const [currency_manager, setCurrencyManager] = useState(false);
     const [modalStack, setModalStack] = useState([]);
@@ -11492,58 +11494,84 @@ export default function App() {
 
         // 1. EXPENSES (Activity Logic: Total Spending IN Period)
         else if (type === 'expense') {
-            expenses.forEach(exp => {
-                let total = 0;
-                // Payments
+            // One rule for every ledger, exactly as the ledger itself shows it:
+            //   NET BALANCE = Σ DEBIT − Σ CREDIT for the selected period.
+            const expenseMovements = (expenseId) => {
+                let dr = 0, cr = 0;
+
+                // Payments / receipts touching this expense ledger
                 payments.forEach(p => {
+                    if (!p || !inRange(p.date)) return;
                     const amt = Number(p.amount || 0);
-                    if (inRange(p.date)) {
-                        if (p.transactionCategory === 'expense' && p.expenseId === exp.id) total += (p.type === 'out' ? amt : -amt);
-                        // Check splits
-                        if (p.isMulti && p.splits) {
-                            p.splits.forEach(s => {
-                                if (s.category === 'expense' && s.targetId === exp.id) total += (p.type === 'out' ? Number(s.amount) : -Number(s.amount));
-                            });
-                        }
+                    if (p.transactionCategory === 'expense' && p.expenseId === expenseId) {
+                        if (p.type === 'out') dr += amt; else cr += amt;
+                    }
+                    if (p.isMulti && Array.isArray(p.splits)) {
+                        p.splits.forEach(s => {
+                            if (!s || s.category !== 'expense' || s.targetId !== expenseId) return;
+                            const a = Number(s.amount || 0);
+                            if (p.type === 'out') dr += a; else cr += a;
+                        });
                     }
                 });
-                // JVs
+
+                // Journal vouchers — DR increases the expense, CR reduces it
                 journalVouchers.forEach(jv => {
-                    if (inRange(jv.date)) {
-                        const amt = Number(jv.amount || 0);
-                        if (jv.isMulti && jv.rows) {
-                            jv.rows.forEach(r => {
-                                if (r.category === 'expense' && r.id === exp.id) {
-                                    if (r.type === 'dr') {
-                                        total += Number(r.amount);
-                                    } else {
-                                        total -= Number(r.amount);
-                                    }
-                                }
-                            });
-                        } else {
-                            if (jv.drType === 'expense' && jv.drId === exp.id) total += amt;
-                            if (jv.crType === 'expense' && jv.crId === exp.id) total -= amt;
-                        }
+                    if (!jv || !inRange(jv.date)) return;
+                    const amt = Number(jv.amount || 0);
+                    if (jv.isMulti && Array.isArray(jv.rows)) {
+                        jv.rows.forEach(r => {
+                            if (!r || r.category !== 'expense') return;
+                            if (r.id !== expenseId && r.aid !== expenseId) return;
+                            const a = Number(r.amount || 0);
+                            if (r.type === 'dr') dr += a; else cr += a;
+                        });
+                    } else {
+                        if (jv.drType === 'expense' && jv.drId === expenseId) dr += amt;
+                        if (jv.crType === 'expense' && jv.crId === expenseId) cr += amt;
                     }
                 });
 
-                // Invoices (Purchase Paid By Expense)
+                // Invoices — mirrored exactly as the expense ledger shows them:
+                //   · purchase voucher expenses  → DEBIT
+                //   · sales voucher expenses     → CREDIT (recovered through the sale)
+                //   · additional expenses        → CREDIT on every voucher type
                 invoices.forEach(inv => {
-                    if (inv.type === 'purchase' && inRange(inv.date)) {
-                        if (inv.addlExpCreditId === exp.id) {
-                            const r = Number(inv.exchangeRate || 1);
-                            const val = Number(inv.addlExpTotal || 0) * r;
-                            total -= val;
-                        }
+                    if (!inv || !inRange(inv.date)) return;
+                    const rate = Number(inv.exchangeRate || 1) || 1;
+                    const isSalesInv = ['sales', 'sales_reg_apt', 'sales_unreg_apt'].includes(inv.type);
+                    const addlIds = new Set();
+
+                    (inv.expenses || []).forEach(e => {
+                        if (!e || e.expenseId !== expenseId) return;
+                        const a = Number(e.amount || 0) * rate;
+                        if (isSalesInv) cr += a; else dr += a;
+                    });
+                    (inv.addlExpenses || []).forEach(e => {
+                        if (!e || e.expenseId !== expenseId) return;
+                        addlIds.add(e.expenseId);
+                        cr += Number(e.amount || 0) * rate;
+                    });
+                    // Legacy split: the payer ledger carries the whole amount as a credit.
+                    // Skipped when the payer IS one of the expense ledgers credited above.
+                    if (inv.type === 'purchase' && inv.addlExpCreditId === expenseId && !addlIds.has(expenseId)) {
+                        cr += Number(inv.addlExpTotal || 0) * rate;
                     }
                 });
 
+                return { dr: round3(dr), cr: round3(cr), net: round3(dr - cr) };
+            };
+
+            expenses.forEach(exp => {
+                const mv = expenseMovements(exp.id);
+                const net = mv.net;
                 // Zero-total ledgers are kept so the register's SHOW ZERO toggle can reveal them.
-                {
-                    // For Expenses: Debit is the Total Amount, Credit is 0
-                    list.push({ id: exp.id, label: exp.name, group: exp.group || 'Primary', rawValue: total, value: `${currencySymbol} ${formatCurrency(total)}`, debit: total, credit: 0 });
-                }
+                list.push({
+                    id: exp.id, label: exp.name, group: exp.group || 'Primary',
+                    rawValue: net,
+                    value: `${currencySymbol} ${formatCurrency(Math.abs(net))}${net < 0 ? ' Cr' : ''}`,
+                    debit: mv.dr, credit: mv.cr
+                });
             });
         }
 
@@ -14882,18 +14910,34 @@ export default function App() {
                 modalId="expense_register"
                 ledgerGroups={true}
                 onItemClick={(item) => {
-                    // FIX: open the ledger DIRECTLY (no intermediate gateway render, no 100ms delay)
+                    // The P&L reads this ledger as debit − credit, so open the P&L expense
+                    // report first; the voucher ledger is one click away inside it.
+                    setExpensePnlTarget({ id: item.id, name: item.label });
+                }}
+                currencySymbol={currencySymbol}
+                hideF1Detl={true}
+                hideDateTabs={true}
+            />
+
+            <ExpensePnlReportModal
+                isOpen={!!expensePnlTarget}
+                onClose={() => setExpensePnlTarget(null)}
+                expenseId={expensePnlTarget?.id || ''}
+                expenseName={expensePnlTarget?.name || ''}
+                invoices={invoices}
+                dateRange={registerDateRange}
+                currencySymbol={currencySymbol}
+                onOpenLedger={() => {
+                    const target = expensePnlTarget;
+                    setExpensePnlTarget(null);
                     setLedgerInitialState({
                         type: 'expense',
-                        id: item.id,
+                        id: target?.id || '',
                         startDate: registerDateRange?.from || '',
                         endDate: registerDateRange?.to || ''
                     });
                     setActiveModal('ledgers');
                 }}
-                currencySymbol={currencySymbol}
-                hideF1Detl={true}
-                hideDateTabs={true}
             />
 
             {/* --- DIRECT EXPENSES REGISTER --- */}
@@ -26596,6 +26640,219 @@ const HideCol = ({ name, id, onHide, color = 'inherit' }) => (
         </button>
     </div>
 );
+
+// --- PROFIT & LOSS EXPENSE REPORT ---------------------------------------------
+// Opened from the Indirect Expenses Register. Shows ONLY the purchase / sales entries
+// that move this expense ledger inside the selected period, newest first, with each
+// voucher expandable to the other ledgers it touches. Totals are DEBIT − CREDIT, so a
+// ledger that is fully recovered through sales reads as a Cr balance - exactly what the
+// P&L puts on the statement.
+const ExpensePnlReportModal = ({
+    isOpen, onClose, expenseId, expenseName, invoices = [], dateRange,
+    currencySymbol = 'AED', onOpenLedger
+}) => {
+    const [expanded, setExpanded] = useState({});
+
+    const from = dateRange?.from || '';
+    const to = dateRange?.to || '';
+
+    const report = useMemo(() => {
+        if (!isOpen || !expenseId) return { rows: [], dr: 0, cr: 0, net: 0 };
+        const inRange = (d) => !!d && (!from || d >= from) && (!to || d <= to);
+        const rows = [];
+
+        (invoices || []).forEach(inv => {
+            if (!inv || !inRange(inv.date)) return;
+            const isSales = ['sales', 'sales_reg_apt', 'sales_unreg_apt'].includes(inv.type);
+            const isPurchase = ['purchase', 'purchase_apt'].includes(inv.type);
+            if (!isSales && !isPurchase) return;
+            const rate = Number(inv.exchangeRate || 1) || 1;
+            const party = inv.partyName || '';
+            const vchType = isSales ? 'SALES INV' : 'PURCHASE INV';
+            const base = { date: inv.date, vchType, party, refNo: inv.refNo || inv.invoiceNo || '' };
+
+            // Extra context shown when a row is expanded (the other ledgers on the voucher)
+            const details = [];
+            const voucherTotal = Number(inv.totalAmount || inv.foreignTotal || 0);
+            if (party) details.push({ label: 'Party', value: party });
+            if (voucherTotal) details.push({ label: 'Voucher Total', value: `${currencySymbol} ${formatCurrency(voucherTotal)}` });
+            if (Number(inv.taxAmount) > 0) details.push({ label: inv.taxName || 'VAT', value: `${currencySymbol} ${formatCurrency(inv.taxAmount)}` });
+            (inv.items || []).forEach(it => {
+                const amt = Number(it.total) || (Number(it.quantity) || 0) * (Number(it.rate) || 0);
+                if (amt) details.push({ label: `Item ${it.productName || it.productId || ''}`.trim(), value: `${currencySymbol} ${formatCurrency(amt)}` });
+            });
+            (inv.expenses || []).forEach(e => {
+                if (!e?.expenseId) return;
+                details.push({ label: `Expense ${e.expenseId === expenseId ? '(this ledger)' : ''}`.trim(), value: `${currencySymbol} ${formatCurrency(e.amount)}` });
+            });
+            (inv.addlExpenses || []).forEach(e => {
+                if (!e?.expenseId) return;
+                details.push({ label: `Addl. Expense ${e.expenseId === expenseId ? '(this ledger)' : ''}`.trim(), value: `${currencySymbol} ${formatCurrency(e.amount)}` });
+            });
+            if (inv.narration) details.push({ label: 'Narration', value: inv.narration });
+
+            // Invoice expenses: purchase debits this ledger, sales credits it.
+            (inv.expenses || []).forEach(e => {
+                if (!e || e.expenseId !== expenseId) return;
+                const a = (Number(e.amount) || 0) * rate;
+                if (!a) return;
+                rows.push({
+                    ...base,
+                    key: `${inv.id}-exp`,
+                    particulars: `${vchType === 'SALES INV' ? 'Sales' : 'Purchase'} expenses`,
+                    dr: isSales ? 0 : a,
+                    cr: isSales ? a : 0,
+                    details
+                });
+            });
+
+            // Additional expenses always credit this ledger.
+            const addlIds = new Set();
+            (inv.addlExpenses || []).forEach(e => {
+                if (!e || e.expenseId !== expenseId) return;
+                addlIds.add(e.expenseId);
+                const a = (Number(e.amount) || 0) * rate;
+                if (!a) return;
+                rows.push({
+                    ...base,
+                    key: `${inv.id}-addl-${rows.length}`,
+                    particulars: 'Additional expense',
+                    dr: 0,
+                    cr: a,
+                    details
+                });
+            });
+
+            // Legacy split: the payer ledger carries the whole amount as a credit.
+            if (inv.type === 'purchase' && inv.addlExpCreditId === expenseId && !addlIds.has(expenseId)) {
+                const a = (Number(inv.addlExpTotal) || 0) * rate;
+                if (a) rows.push({ ...base, key: `${inv.id}-payer`, particulars: 'Additional expense (paid by)', dr: 0, cr: a, details });
+            }
+        });
+
+        rows.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+        const dr = round3(rows.reduce((s, r) => s + r.dr, 0));
+        const cr = round3(rows.reduce((s, r) => s + r.cr, 0));
+        return { rows, dr, cr, net: round3(dr - cr) };
+    }, [isOpen, expenseId, invoices, from, to, currencySymbol]);
+
+    if (!isOpen) return null;
+
+    const netLabel = report.net < 0
+        ? `${currencySymbol} ${formatCurrency(Math.abs(report.net))} Cr`
+        : `${currencySymbol} ${formatCurrency(report.net)} Dr`;
+
+    return (
+        <div className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-2 md:p-6" onClick={onClose}>
+            <div className="bg-white w-full max-w-5xl max-h-full rounded-xl shadow-2xl overflow-hidden flex flex-col" onClick={e => e.stopPropagation()}>
+                {/* HEADER */}
+                <div className="bg-[#0a2e38] text-white px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                        <button onClick={onClose} className="p-1 rounded hover:bg-white/10" title="Back"><ChevronLeft size={18} /></button>
+                        <div className="min-w-0">
+                            <div className="text-[9px] font-black uppercase tracking-[0.2em] opacity-60">Profit &amp; Loss</div>
+                            <div className="text-[12px] md:text-sm font-black uppercase tracking-wide truncate">{expenseName || 'Expense'}</div>
+                        </div>
+                    </div>
+                    <div className="flex items-center gap-3 text-[10px] font-black">
+                        <div className="hidden sm:flex flex-col items-end leading-tight">
+                            <span className="opacity-60 text-[8px] uppercase tracking-widest">Period</span>
+                            <span className="font-mono">{from || '—'} → {to || '—'}</span>
+                        </div>
+                        {onOpenLedger && (
+                            <button onClick={onOpenLedger} className="px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[9px] font-black uppercase tracking-wide">Voucher Ledger</button>
+                        )}
+                        <button onClick={onClose} className="p-1 rounded hover:bg-white/10" title="Close"><X size={16} /></button>
+                    </div>
+                </div>
+
+                {/* TOTALS */}
+                <div className="bg-[#f0f5fc] border-b border-slate-200 px-4 py-2 flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] font-black shrink-0">
+                    <span className="text-slate-500 uppercase tracking-wide text-[9px]">Debit</span>
+                    <span className="font-mono text-green-700">{formatCurrency(report.dr)}</span>
+                    <span className="text-slate-400">|</span>
+                    <span className="text-slate-500 uppercase tracking-wide text-[9px]">Credit</span>
+                    <span className="font-mono text-red-600">{formatCurrency(report.cr)}</span>
+                    <span className="text-slate-400">|</span>
+                    <span className="text-slate-500 uppercase tracking-wide text-[9px]">Net (Dr − Cr)</span>
+                    <span className={`font-mono ${report.net < 0 ? 'text-red-600' : 'text-slate-800'}`}>{netLabel}</span>
+                    <span className="ml-auto text-[9px] text-slate-400">{report.rows.length} entr{report.rows.length === 1 ? 'y' : 'ies'}</span>
+                </div>
+
+                {/* TABLE */}
+                <div className="overflow-auto flex-1">
+                    <table className="w-full text-left border-collapse">
+                        <thead className="sticky top-0 z-10">
+                            <tr className="bg-[#f0f5fc] text-slate-600 border-b border-slate-300 text-[10px] uppercase tracking-wide">
+                                <th className="p-2 border-r border-slate-200 w-28">Period</th>
+                                <th className="p-2 border-r border-slate-200 w-32">Vch Type</th>
+                                <th className="p-2 border-r border-slate-200">Account Name (Date / Details)</th>
+                                <th className="p-2 border-r border-slate-200">Particulars</th>
+                                <th className="p-2 border-r border-slate-200 text-right w-32">Debit</th>
+                                <th className="p-2 text-right w-32">Credit</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {report.rows.length === 0 && (
+                                <tr>
+                                    <td colSpan={6} className="p-10 text-center">
+                                        <div className="text-slate-400 font-black text-sm uppercase tracking-wide">No matches found</div>
+                                        <div className="text-slate-400 text-[10px] mt-1">No purchase or sales voucher in this period moves this expense ledger.</div>
+                                    </td>
+                                </tr>
+                            )}
+                            {report.rows.map(row => {
+                                const open = !!expanded[row.key];
+                                return (
+                                    <tr key={row.key}
+                                        className="border-b border-slate-100 hover:bg-blue-50/40 cursor-pointer align-top"
+                                        onClick={() => setExpanded(p => ({ ...p, [row.key]: !p[row.key] }))}
+                                    >
+                                        <td className="p-2 text-[11px] font-bold text-slate-600 whitespace-nowrap">{row.date}</td>
+                                        <td className="p-2">
+                                            <span className={`px-1.5 py-0.5 rounded text-[8px] font-black uppercase border ${row.vchType === 'SALES INV' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-blue-50 text-blue-700 border-blue-200'}`}>{row.vchType}</span>
+                                        </td>
+                                        <td className="p-2">
+                                            <div className="flex items-start gap-1.5">
+                                                <span className="text-slate-400 text-[9px] mt-0.5">{open ? '▾' : '▸'}</span>
+                                                <div className="min-w-0">
+                                                    <div className="font-black text-slate-800 text-[11px] truncate">{row.party || '—'}</div>
+                                                    <div className="text-[9px] text-slate-400 font-mono">{row.date}{row.refNo ? ` · ${row.refNo}` : ''}</div>
+                                                    {open && (
+                                                        <div className="mt-1 pl-2 border-l-2 border-blue-200 space-y-0.5">
+                                                            {row.details.map((d, i) => (
+                                                                <div key={i} className="flex justify-between gap-4 text-[10px] text-slate-500">
+                                                                    <span className="italic">{d.label}</span>
+                                                                    <span className="font-bold text-slate-700">{d.value}</span>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </td>
+                                        <td className="p-2 text-[11px] text-slate-600">{row.particulars}</td>
+                                        <td className={`p-2 text-right font-mono text-[11px] font-black ${row.dr ? 'text-green-700' : 'text-slate-300'}`}>{row.dr ? formatCurrency(row.dr) : '-'}</td>
+                                        <td className={`p-2 text-right font-mono text-[11px] font-black ${row.cr ? 'text-red-600' : 'text-slate-300'}`}>{row.cr ? formatCurrency(row.cr) : '-'}</td>
+                                    </tr>
+                                );
+                            })}
+                        </tbody>
+                        {report.rows.length > 0 && (
+                            <tfoot className="sticky bottom-0">
+                                <tr className="bg-[#0a2e38] text-white text-[11px] font-black">
+                                    <td className="p-2" colSpan={4}>TOTAL — DEBIT − CREDIT</td>
+                                    <td className="p-2 text-right font-mono text-green-300">{formatCurrency(report.dr)}</td>
+                                    <td className="p-2 text-right font-mono text-red-300">{formatCurrency(report.cr)}</td>
+                                </tr>
+                            </tfoot>
+                        )}
+                    </table>
+                </div>
+            </div>
+        </div>
+    );
+};
 
 // --- UPDATED LEDGER MODAL (With Collapsible Tools & Persistent Header) ---
 const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userRole, parties, partiesRef, products, productsRef, expenses, directExpenseAccounts = [], incomeAccounts, accounts, accountsRef, capitalAccounts, assetAccounts, taxRates, subUsers = [], initialState, onViewTransaction, onDeleteTransaction, onBulkDelete, savedFilter, onFilterSave, currencySymbol, globalDateCmd, onAddToFavorites, onOpenVoucherPicker, displayCompanyName, companyProfile }) => {
@@ -38993,22 +39250,37 @@ const FinancialReportsModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                     const grandTotal = safeNum(d.totalAmount || d.amount || 0);
                     const tax = safeNum(d.taxAmount);
                     let docDirectExp = 0;
+                    const isSalesDoc = ['sales', 'sales_reg_apt', 'sales_unreg_apt'].includes(d.type);
 
+                    // Expenses on the voucher are mirrored EXACTLY as the expense ledger shows them,
+                    // so an indirect expense reads debit − credit for the period:
+                    //   · sales vouchers CREDIT the expense ledger (the cost is recovered through the
+                    //     sale - the "sold as a service" case), so they reduce the period expense;
+                    //   · purchase voucher expenses are debited, and their additional expenses are
+                    //     credited (accrued / paid by someone else).
                     if (d.expenses && Array.isArray(d.expenses)) {
                         d.expenses.forEach(e => {
-                            addExpenseToMaps(e.expenseId, e.amount, 'out');
+                            addExpenseToMaps(e.expenseId, e.amount, isSalesDoc ? 'in' : 'out');
+                        });
+                    }
+                    if (d.addlExpenses && Array.isArray(d.addlExpenses)) {
+                        d.addlExpenses.forEach(e => {
+                            addExpenseToMaps(e.expenseId, e.amount, 'in');
                         });
                     }
 
                     // Sales Account (Net) = the net sale only: VAT and the additional expenses are
                     // excluded, exactly as the sales register shows it. This figure feeds the P&L.
-                    if (d.type === 'sales' || d.type === 'sales_reg_apt' || d.type === 'sales_unreg_apt') totalSales += salesNetValue(d, grandTotal);
+                    if (isSalesDoc) totalSales += salesNetValue(d, grandTotal);
                     if (d.type === 'purchase' || d.type === 'purchase_apt') {
                         const purePurchase = grandTotal - tax - docDirectExp;
                         totalPurchases += purePurchase;
 
-                        // Indirect Exp Credit (Paid By)
-                        if (d.addlExpCreditId) {
+                        // Indirect Exp Credit (Paid By). The additional expenses themselves are already
+                        // credited above, so only a payer that is NOT one of those expense ledgers is
+                        // credited here - otherwise the same amount would be taken out twice.
+                        const addlIds = new Set((d.addlExpenses || []).map(e => e?.expenseId).filter(Boolean));
+                        if (d.addlExpCreditId && !addlIds.has(d.addlExpCreditId)) {
                             const expObj = expenses.find(e => e.id === d.addlExpCreditId);
                             if (expObj) {
                                 const r = Number(d.exchangeRate || 1);
@@ -40042,8 +40314,12 @@ const FinancialReportsModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                                                     </div>
                                                 ))}
                                                 <div className="flex justify-between font-black text-red-600 border-t border-slate-200 pt-2 mt-1 text-[10px] uppercase">
-                                                    <span>Total Indirect Expenses</span>
-                                                    <span className="font-mono">- {formatCurrency(data.totalIndirectExpenses)}</span>
+                                                    <span>Total Indirect Expenses <span className="text-[8px] font-bold text-slate-400 normal-case">(debit − credit)</span></span>
+                                                    <span className="font-mono">
+                                                        {data.totalIndirectExpenses < 0
+                                                            ? `+ ${formatCurrency(Math.abs(data.totalIndirectExpenses))} Cr`
+                                                            : `- ${formatCurrency(data.totalIndirectExpenses)}`}
+                                                    </span>
                                                 </div>
                                             </div>
                                         </div>
