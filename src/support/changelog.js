@@ -28,6 +28,18 @@ export const CHANGE_KINDS = {
 
 export const CHANGELOG = [
     {
+        version: '2.8.34',
+        date: '2026-12-02',
+        title: 'Net sales total, clearer expense choices and solid manufacturing values',
+        items: [
+            { kind: 'new', text: 'Sales voucher - expenses included in the rate: the sub-total is now called NET SALES TOTAL and shows sales minus expenses. The grand total is still net sales + expenses (+ VAT), so the invoice value itself does not change.' },
+            { kind: 'fix', text: 'The included-expense effect now stays after saving and reopening, and it recalculates correctly when the voucher is edited again. Vouchers saved earlier correct themselves - there is no need to open and save each one.' },
+            { kind: 'improve', text: 'Item ledger and the item-wise register show the NET sales value and the net rate; the customer ledger and the sales register keep the gross amount, and the financial statements are unchanged.' },
+            { kind: 'improve', text: 'Choosing how to treat expenses is clearer: both methods show only their heading, and clicking a heading opens the full explanation.' },
+            { kind: 'fix', text: 'Manufacturing (BOM) vouchers: the item ledger now uses the amount saved on the voucher itself, so 11,728.56 no longer appears as 11,730.60.' }
+        ]
+    },
+    {
         version: '2.8.33',
         date: '2026-11-15',
         title: 'Sales invoice total: real value + VAT',

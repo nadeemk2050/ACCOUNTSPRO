@@ -18558,6 +18558,8 @@ const InvoiceModal = (props) => {
     // ✅ NEW: Sales Expense Mode Selection
     const [salesExpenseMode, setSalesExpenseMode] = useState(''); // 'include' or 'add'
     const [showExpenseModeModal, setShowExpenseModeModal] = useState(false);
+    // Which expense-method card is expanded to show its instructions ('' = both collapsed)
+    const [expenseInfoOpen, setExpenseInfoOpen] = useState('');
     const [showMoreTools, setShowMoreTools] = useState(false);
     const [autoRounding, setAutoRounding] = useState(false);
     const [showLocPicker, setShowLocPicker] = useState(false);
@@ -18855,10 +18857,21 @@ const InvoiceModal = (props) => {
                         const __qtySales = Number(i.quantity) || 0;
                         const __differsSales = __origSales > 0 && Math.abs(__savedSales - __origSales) > 0.0005;
                         if (__origSales > 0 && __qtySales > 0 && __differsSales) rawTotal = __qtySales * __origSales;
-                        // A voucher saved before the original rate was kept cannot be proven to be
-                        // un-reduced, so its figures stay exactly as saved and the expense is not
-                        // taken out a second time.
-                        salesExpenseInsideRate = __origSales <= 0;
+                        // Is the saved line still the GROSS figure (qty x rate) the user typed, or has
+                        // the expense already been baked into it? A line that is exactly qty x rate has
+                        // not had the expense taken out yet, so it must still be deducted (once) in the
+                        // AIE box after reopening.
+                        const __savedLineTotal = Number.isFinite(savedTotal)
+                            ? savedTotal
+                            : (Number(i.total) || 0);
+                        const __lineIsGross = __savedSales > 0 && __qtySales > 0 &&
+                            Math.abs(__savedLineTotal - __qtySales * __savedSales) < 0.01;
+                        // The explicit flag written by a new save wins. Vouchers saved before the flag
+                        // existed fall back to the old rule: no original rate on the line means the
+                        // figures are exactly as typed (gross), so the effect must be shown again.
+                        salesExpenseInsideRate = i.expenseInRate === true ? true
+                            : i.expenseInRate === false ? false
+                                : (__origSales <= 0 && !__lineIsGross);
                     }
                     const total = rawTotal ? Number(rawTotal.toFixed(3)) : '';
                     return {
@@ -19055,8 +19068,10 @@ const InvoiceModal = (props) => {
                 // Saved mode; vouchers written before it existed default to 'supplier' (old behaviour)
                 setAddlExpMode(initialData.addlExpMode || (initialData.addlExpToSupplier === false ? '' : 'supplier'));
                 // NOTE: Do NOT auto-open showAddlExp — always start collapsed; user can click Edit Expenses
-                if (initialData.salesExpenseMode) setSalesExpenseMode(initialData.salesExpenseMode);
             }
+            // Restore the sales expense method even when the expense rows are empty, otherwise a
+            // reopened voucher silently forgets that its rates already carry the expense.
+            if (initialData?.salesExpenseMode) setSalesExpenseMode(initialData.salesExpenseMode);
 
             // Decoupled secondary loader: handled dynamically above with full mapping
             if (initialData) {
@@ -19310,6 +19325,11 @@ const InvoiceModal = (props) => {
         const itemsValueTotal = round3(itemsTotal);
         const netItemsTotal = itemsValueTotal;
         const taxBaseTotal = itemsValueTotal;
+        // Sales with the expenses INCLUDED in the rates: the expense has already been taken out
+        // of the price, so the figure the user reads as the sub-total is the NET sales value.
+        // The expense is added back on top only to rebuild the voucher total (which is unchanged).
+        const salesIncludeNow = voucherType === 'sales' && salesExpenseMode === 'include';
+        const netSalesTotal = round3(Math.max(0, itemsTotal - (salesIncludeNow ? addlExpTotal : 0)));
         if (enableTax && (selectedTaxId || Number(taxPercent) > 0)) {
             taxAmount = round3((taxBaseTotal * (Number(taxPercent) || 0)) / 100);
         }
@@ -19324,10 +19344,11 @@ const InvoiceModal = (props) => {
             // in 'others'/'' modes they are capitalised/recorded but paid outside this voucher.
             grandTotalForeign = round3(itemsTotal + (affectRates ? 0 : expTotal) + taxAmount + (addlExpToSupplier ? addlExpTotal : 0));
         } else {
-            // Mode 1 (include) or default: Don't add to total for sales (will reduce rates instead)
             // Mode 1 (include) or default: the expense already sits inside the rates, so the
-            // voucher value is the real item value + VAT (the expense is not added again).
-            grandTotalForeign = round3(netItemsTotal + (affectRates ? 0 : expTotal) + taxAmount);
+            // voucher value is the NET sales value + the expenses taken out of the rates + VAT.
+            // Putting the expense back is exactly the real item value the user typed — the
+            // grand total therefore keeps the same figure as before.
+            grandTotalForeign = round3(netSalesTotal + (salesIncludeNow ? addlExpTotal : 0) + (affectRates ? 0 : expTotal) + taxAmount);
         }
 
         const rate = Number(formData.exchangeRate) || 1;
@@ -19336,6 +19357,8 @@ const InvoiceModal = (props) => {
         return { 
             itemsTotal: netItemsTotal,
             itemsTotalGross: round3(itemsTotal),
+            netSalesTotal,
+            salesInclude: salesIncludeNow,
             taxBase: taxBaseTotal,
             expTotal: round3(expTotal), 
             taxAmount: round3(taxAmount), 
@@ -19766,14 +19789,23 @@ const InvoiceModal = (props) => {
         // We no longer require 'Paid By' for Purchase as additional expenses are not paid yet and credit their respective ledgers.
 
         if (cleanAddlExpenses.length > 0 && voucherType === 'sales' && !salesExpenseMode) {
+            setExpenseInfoOpen('');
             setShowExpenseModeModal(true);
             return alert("âš ï¸ Please select how to handle additional expenses (Include or Add).");
         }
 
-        const cleanItems = finalItems.filter(i => i.productId && i.quantity > 0).map(i => {
+        // Sales + "include expenses in rate": the line keeps the GROSS figures the user typed and
+        // the net (expense deducted) figures are stored beside them. That is what makes the effect
+        // survive a reload, and lets the item register read the net while the sales register keeps
+        // the gross.
+        const salesIncludeSave = voucherType === 'sales' && salesExpenseMode === 'include';
+        const cleanItems = finalItems.map((i, idx) => {
+            if (!i.productId || !(Number(i.quantity) > 0)) return null;
             const q = round3(i.quantity);
             const r = round3(i.rate);
             const t = round3(i.total) || round3(q * r);
+            const split = salesIncludeSave ? expenseSplit.rows[idx] : null;
+            const hasSplit = !!(split && split.allocated > 0);
             return {
                 productId: i.productId,
                 quantity: q,
@@ -19781,9 +19813,13 @@ const InvoiceModal = (props) => {
                 total: t,
                 pieces: round3(i.pieces),
                 lotId: i.lotId || null,
-                originalRate: i.originalRate ? round3(i.originalRate) : null
+                originalRate: i.originalRate ? round3(i.originalRate) : null,
+                expenseInRate: salesIncludeSave ? false : null,
+                netRate: hasSplit ? round3(split.effRate) : null,
+                netAmount: hasSplit ? round3(split.effTotal) : null,
+                expenseShare: hasSplit ? round3(split.allocated) : null
             };
-        });
+        }).filter(Boolean);
 
         const cleanExpenses = invExpenses.filter(e => e.expenseId && e.amount > 0).map(e => ({
             expenseId: e.expenseId, amount: Number(e.amount)
@@ -19844,6 +19880,10 @@ const InvoiceModal = (props) => {
                     addlExpMode: voucherType === 'purchase' ? (addlExpMode || '') : null, // 'supplier' | 'others' | ''
                     addlExpToSupplier: voucherType === 'purchase' ? !!addlExpToSupplier : null, // legacy mirror: true only when payable on this voucher
                     salesExpenseMode: voucherType === 'sales' ? (salesExpenseMode || null) : null, // Save mode for sales
+                    // Marks the voucher as "expense already applied on screen" and stores the net sales
+                    // figure, so reopening shows the same effect and reports never have to guess.
+                    salesExpenseApplied: voucherType === 'sales' && salesExpenseMode === 'include' ? true : null,
+                    netSalesTotal: voucherType === 'sales' && salesExpenseMode === 'include' ? totals.netSalesTotal : null,
                     totalAmount: totals.grandTotalBase,
                     foreignTotal: totals.grandTotalForeign,
                     currencySymbol: currencies.find(c => c.id === formData.currencyId)?.symbol || currencySymbol,
@@ -21151,6 +21191,7 @@ const InvoiceModal = (props) => {
                                         type="button" 
                                         onClick={() => {
                                             if (voucherType === 'sales') {
+                                                setExpenseInfoOpen('');
                                                 setShowExpenseModeModal(true);
                                             } else {
                                                 setShowAddlExp(true);
@@ -21332,8 +21373,8 @@ const InvoiceModal = (props) => {
                             QTY: <span className="text-slate-800">{format3(totals.totalQty)}</span>
                         </span>
                         <span className="w-px h-4 bg-slate-300 shrink-0" />
-                        <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide shrink-0">SUB TOTAL</span>
-                        <span className="text-[11px] font-black text-slate-700 font-mono shrink-0">{format3(totals.itemsTotal)} <span className="text-slate-400">{currentSym}</span></span>
+                        <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide shrink-0">{totals.salesInclude ? 'NET SALES TOTAL' : 'SUB TOTAL'}</span>
+                        <span className="text-[11px] font-black text-slate-700 font-mono shrink-0">{format3(totals.salesInclude ? totals.netSalesTotal : totals.itemsTotal)} <span className="text-slate-400">{currentSym}</span></span>
                         {totals.addlExpTotal > 0 && (<>
                             <span className="w-px h-4 bg-slate-300 shrink-0" />
                             <span className="text-[10px] font-black text-orange-600 uppercase tracking-wide shrink-0">EXP</span>
@@ -21476,63 +21517,142 @@ const InvoiceModal = (props) => {
                 {
                     showExpenseModeModal && voucherType === 'sales' && (
                         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[9999]" onClick={() => setShowExpenseModeModal(false)}>
-                            <div className="bg-white rounded-xl shadow-2xl p-6 max-w-md w-full mx-4 animate-in zoom-in-95" onClick={e => e.stopPropagation()}>
-                                <h3 className="text-lg font-bold text-slate-800 mb-2 flex items-center gap-2">
-                                    <span className="text-2xl">💰</span> Choose Expense Method
-                                </h3>
-                                <p className="text-xs text-slate-500 mb-4">How should expenses affect this sales invoice?</p>
-
-                                <div className="space-y-3">
-                                    {/* Option 1: Include in Rate */}
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            setSalesExpenseMode('include');
-                                            setShowExpenseModeModal(false);
-                                            setShowAddlExp(true);
-                                            if (addlExpenses.length === 0) setAddlExpenses([{ expenseId: '', amount: '' }]);
-                                        }}
-                                        className="w-full p-4 border-2 border-blue-200 rounded-lg hover:border-blue-400 hover:bg-blue-50 transition-all text-left group"
-                                    >
-                                        <div className="flex items-start gap-3">
-                                            <div className="w-8 h-8 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center font-bold text-sm group-hover:bg-blue-200">1</div>
-                                            <div className="flex-1">
-                                                <div className="font-bold text-slate-800 mb-1">Include Expenses in Rate</div>
-                                                <div className="text-xs text-slate-600">Expenses reduce item rates proportionally. Final invoice shows reduced item values.</div>
-                                                <div className="text-[10px] text-blue-600 mt-1 font-semibold">Example: $1000 item - $100 exp = $900 effective rate</div>
-                                            </div>
-                                        </div>
-                                    </button>
-
-                                    {/* Option 2: Add to Rate */}
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            setSalesExpenseMode('add');
-                                            setShowExpenseModeModal(false);
-                                            setShowAddlExp(true);
-                                            if (addlExpenses.length === 0) setAddlExpenses([{ expenseId: '', amount: '' }]);
-                                        }}
-                                        className="w-full p-4 border-2 border-green-200 rounded-lg hover:border-green-400 hover:bg-green-50 transition-all text-left group"
-                                    >
-                                        <div className="flex items-start gap-3">
-                                            <div className="w-8 h-8 rounded-full bg-green-100 text-green-600 flex items-center justify-center font-bold text-sm group-hover:bg-green-200">2</div>
-                                            <div className="flex-1">
-                                                <div className="font-bold text-slate-800 mb-1">Add Expenses with Rate</div>
-                                                <div className="text-xs text-slate-600">Expenses shown separately, added to invoice total. Item rates unchanged.</div>
-                                                <div className="text-[10px] text-green-600 mt-1 font-semibold">Example: $1000 item + $100 exp = $1100 total</div>
-                                            </div>
-                                        </div>
-                                    </button>
+                            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg mx-4 animate-in zoom-in-95 overflow-hidden" onClick={e => e.stopPropagation()}>
+                                <div className="px-5 pt-5 pb-4 border-b border-slate-100 bg-gradient-to-br from-slate-50 to-white">
+                                    <h3 className="text-base font-black text-slate-800 flex items-center gap-2 tracking-tight">
+                                        <span className="w-9 h-9 rounded-xl bg-amber-100 text-amber-600 flex items-center justify-center text-xl shrink-0">💰</span>
+                                        Choose Expense Method
+                                    </h3>
+                                    <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">How should the additional expenses affect this sales invoice? Pick the method that matches how the buyer is actually being charged.</p>
+                                    <p className="text-[9px] font-bold text-slate-400 mt-1">Click a heading to read the full explanation - click it again to hide it.</p>
                                 </div>
 
-                                <button
-                                    type="button"
-                                    onClick={() => setShowExpenseModeModal(false)}
-                                    className="w-full mt-4 px-4 py-2 text-sm text-slate-500 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
-                                >
-                                    Cancel
-                                </button>
+                                <div className="p-4 space-y-3 max-h-[60vh] overflow-y-auto">
+                                    {/* Option 1: Include in Rate */}
+                                    <div className={`w-full border-2 rounded-xl overflow-hidden transition-all ${expenseInfoOpen === 'include' ? 'border-blue-400 shadow-sm' : 'border-blue-200'}`}>
+                                        <div className="flex items-center gap-2 px-3 py-2.5 bg-blue-50/80">
+                                            <button
+                                                type="button"
+                                                onClick={() => setExpenseInfoOpen(prev => prev === 'include' ? '' : 'include')}
+                                                className="flex items-center gap-3 flex-1 min-w-0 text-left hover:opacity-80 transition-opacity"
+                                                title="Click to read the full explanation"
+                                            >
+                                                <div className="w-7 h-7 rounded-full bg-blue-600 text-white flex items-center justify-center font-black text-xs shadow-sm shrink-0">1</div>
+                                                <div className="min-w-0 flex-1">
+                                                    <div className="font-black text-slate-800 text-[13px] leading-tight">Include Expenses in Rate</div>
+                                                    <div className="text-[9px] font-black uppercase tracking-[0.12em] text-blue-600 mt-0.5">Net price - reduces the item rate</div>
+                                                </div>
+                                                <span className={`text-blue-500 text-[10px] shrink-0 transition-transform duration-200 ${expenseInfoOpen === 'include' ? 'rotate-180' : ''}`}>▼</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setSalesExpenseMode('include');
+                                                    setShowExpenseModeModal(false);
+                                                    setShowAddlExp(true);
+                                                    if (addlExpenses.length === 0) setAddlExpenses([{ expenseId: '', amount: '' }]);
+                                                }}
+                                                className="shrink-0 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black uppercase tracking-wide shadow-sm transition-colors"
+                                            >
+                                                Select
+                                            </button>
+                                        </div>
+                                        {expenseInfoOpen === 'include' && (
+                                            <div className="bg-white border-t border-blue-100">
+                                                <div className="px-4 pt-2.5 pb-1 text-[9px] font-black uppercase tracking-[0.14em] text-blue-500">How it affects your books</div>
+                                                <ul className="px-4 pb-2 space-y-2">
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
+                                                        <span>Expenses reduce the item rates <b className="text-slate-800">proportionally</b> - the invoice finally shows the reduced item price and values.</span>
+                                                    </li>
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
+                                                        <span><b className="text-slate-800">NET SALES TOTAL</b> shows <b className="text-slate-800">sales - expenses</b> (the real item price) for perfect reporting, and the <b className="text-slate-800">item ledger</b> gets each item's net sales value.</span>
+                                                    </li>
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
+                                                        <span>The <b className="text-slate-800">customer ledger</b> still shows the full grand total receivable from the customer.</span>
+                                                    </li>
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
+                                                        <span>The <b className="text-slate-800">sales register</b> also shows that grand total, because the sales register always carries the gross sales value.</span>
+                                                    </li>
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
+                                                        <span>Do not want the expense to touch the price at all? Record it with a <b className="text-slate-800">Journal Voucher</b> or a <b className="text-slate-800">Payment Voucher</b> instead.</span>
+                                                    </li>
+                                                </ul>
+                                                <div className="mx-4 mb-3 rounded-lg bg-blue-100/70 border border-blue-200 px-3 py-1.5 text-[10px] font-bold text-blue-700">Example: $1,000 item - $100 expense = $900 effective rate (net sales)</div>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    {/* Option 2: Add to Rate */}
+                                    <div className={`w-full border-2 rounded-xl overflow-hidden transition-all ${expenseInfoOpen === 'add' ? 'border-green-400 shadow-sm' : 'border-green-200'}`}>
+                                        <div className="flex items-center gap-2 px-3 py-2.5 bg-green-50/80">
+                                            <button
+                                                type="button"
+                                                onClick={() => setExpenseInfoOpen(prev => prev === 'add' ? '' : 'add')}
+                                                className="flex items-center gap-3 flex-1 min-w-0 text-left hover:opacity-80 transition-opacity"
+                                                title="Click to read the full explanation"
+                                            >
+                                                <div className="w-7 h-7 rounded-full bg-green-600 text-white flex items-center justify-center font-black text-xs shadow-sm shrink-0">2</div>
+                                                <div className="min-w-0 flex-1">
+                                                    <div className="font-black text-slate-800 text-[13px] leading-tight">Add Expenses with Rate</div>
+                                                    <div className="text-[9px] font-black uppercase tracking-[0.12em] text-green-600 mt-0.5">Gross total - item rates unchanged</div>
+                                                </div>
+                                                <span className={`text-green-500 text-[10px] shrink-0 transition-transform duration-200 ${expenseInfoOpen === 'add' ? 'rotate-180' : ''}`}>▼</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setSalesExpenseMode('add');
+                                                    setShowExpenseModeModal(false);
+                                                    setShowAddlExp(true);
+                                                    if (addlExpenses.length === 0) setAddlExpenses([{ expenseId: '', amount: '' }]);
+                                                }}
+                                                className="shrink-0 px-3 py-1.5 rounded-lg bg-green-600 hover:bg-green-700 text-white text-[10px] font-black uppercase tracking-wide shadow-sm transition-colors"
+                                            >
+                                                Select
+                                            </button>
+                                        </div>
+                                        {expenseInfoOpen === 'add' && (
+                                            <div className="bg-white border-t border-green-100">
+                                                <div className="px-4 pt-2.5 pb-1 text-[9px] font-black uppercase tracking-[0.14em] text-green-500">How it affects your books</div>
+                                                <ul className="px-4 pb-2 space-y-2">
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-green-500 shrink-0"></span>
+                                                        <span>Expenses are shown <b className="text-slate-800">separately</b> and never touch the net sales value or the item prices - the buyer pays them on top of the rate.</span>
+                                                    </li>
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-green-500 shrink-0"></span>
+                                                        <span>The expense is added to the net sales to build the <b className="text-slate-800">invoice grand total</b>; the item rates stay exactly as entered.</span>
+                                                    </li>
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-green-500 shrink-0"></span>
+                                                        <span><b className="text-slate-800">Customer ledger</b> and <b className="text-slate-800">sales register</b> both show the same grand total (net sales + expenses).</span>
+                                                    </li>
+                                                    <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
+                                                        <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-green-500 shrink-0"></span>
+                                                        <span>Use this when the buyer reimburses these costs on top of the goods price.</span>
+                                                    </li>
+                                                </ul>
+                                                <div className="mx-4 mb-3 rounded-lg bg-green-100/70 border border-green-200 px-3 py-1.5 text-[10px] font-bold text-green-700">Example: $1,000 item + $100 expense = $1,100 total</div>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+
+                                <div className="px-4 pb-4 pt-1 border-t border-slate-100">
+                                    <p className="text-[9px] text-slate-400 text-center mb-2">You can change this later with <b className="text-slate-500">EDIT / VIEW EXP</b> on the voucher.</p>
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowExpenseModeModal(false)}
+                                        className="w-full px-4 py-2 text-sm text-slate-500 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                                    >
+                                        Cancel
+                                    </button>
+                                </div>
                             </div>
                         </div>
                     )
@@ -27045,11 +27165,19 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                             }
                         } else if (docType === 'mfg') {
                             if (filter.type === 'item') {
+                                // The amount saved on the manufacturing line is authoritative: it can be a
+                                // negotiated / BOM value that is NOT exactly qty x rate (11,728.56 saved
+                                // vs 5,145 x 2.28 = 11,730.60). Only fall back to qty x rate when the
+                                // line carries no amount at all.
+                                const mfgLineValue = (i) => {
+                                    const stored = Number(i.total);
+                                    return Number.isFinite(stored) && stored !== 0 ? stored : (Number(i.quantity) || 0) * (Number(i.rate) || 0);
+                                };
                                 const producedMatches = d.produced?.filter(i => i.productId === filter.id) || [];
-                                const producedVal = producedMatches.reduce((acc, i) => acc + (Number(i.quantity) * Number(i.rate)), 0);
+                                const producedVal = producedMatches.reduce((acc, i) => acc + mfgLineValue(i), 0);
                                 const producedQty = producedMatches.reduce((acc, i) => acc + Number(i.quantity), 0);
                                 const consumedMatches = d.consumed?.filter(i => i.productId === filter.id) || [];
-                                const consumedVal = consumedMatches.reduce((acc, i) => acc + (Number(i.quantity) * Number(i.rate)), 0);
+                                const consumedVal = consumedMatches.reduce((acc, i) => acc + mfgLineValue(i), 0);
                                 const consumedQty = consumedMatches.reduce((acc, i) => acc + Number(i.quantity), 0);
                                 amtIn = producedVal; qIn = producedQty;
                                 amtOut = consumedVal; qOut = consumedQty;
@@ -27311,8 +27439,14 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                     subItems: (d.items || []).map(i => ({
                         productId: i.productId,
                         quantity: Number(i.quantity || i.qty || 0),
-                        rate: Number(i.rate || 0)
+                        rate: Number(i.rate || 0),
+                        netAmount: i.netAmount !== undefined && i.netAmount !== null && i.netAmount !== '' ? Number(i.netAmount) : null
                     })),
+                    // Keep the expense context on the row so the item-wise summary can show the NET
+                    // sales value for vouchers whose expenses sit inside the rates. Stored in the
+                    // voucher's BASE currency, the same unit the register amounts use.
+                    addlExpValueBase: round3(safeNum(d.addlExpTotal || 0) * safeNum(d.exchangeRate || 1)),
+                    salesExpenseMode: d.salesExpenseMode || null,
                     amountIn: extra.amtIn || 0, amountOut: extra.amtOut || 0,
                     qtyIn: extra.qtyIn || 0, qtyOut: extra.qtyOut || 0,
                     rateIn: extra.rateIn || 0, rateOut: extra.rateOut || 0,
@@ -27373,7 +27507,31 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                             const isOutward = ['sales', 'sales_reg_apt', 'sales_unreg_apt', 'purchase_return', 'debit_note'].includes(d.type);
                             if (!isInward && !isOutward) return; // Ignore non-stock invoices (Proforma, etc.)
 
-                            const itemAmt = matchedItems.reduce((sum, i) => sum + (Number(i.quantity || i.qty || 0) * Number(i.rate || 0)), 0);
+                            // Sales with the expenses included in the rates: the ITEM register shows the
+                            // NET value of the line (the expense is already taken out), while the SALES
+                            // register keeps the gross (net sales + expenses). Worked out from the
+                            // voucher itself, so vouchers saved earlier correct themselves without
+                            // being opened and saved again.
+                            const salesIncludeItem = d.type === 'sales' && d.salesExpenseMode === 'include';
+                            const expForeign = salesIncludeItem ? safeNum(d.addlExpTotal || 0) : 0;
+                            // A line saved with the expense already merged keeps its original rate
+                            // beside the reduced one; a normal line is simply qty x rate.
+                            const grossRateOf = (x) => {
+                                const orig = Number(x.originalRate) || 0;
+                                const r = Number(x.rate) || 0;
+                                return (orig > 0 && Math.abs(r - orig) > 0.0005) ? orig : r;
+                            };
+                            const grossLineOf = (x) => (Number(x.quantity || x.qty || 0) || 0) * grossRateOf(x);
+                            const grossAllItems = salesIncludeItem
+                                ? (d.items || []).reduce((s, x) => s + grossLineOf(x), 0)
+                                : 0;
+                            const itemAmt = matchedItems.reduce((sum, i) => {
+                                const q = Number(i.quantity || i.qty || 0) || 0;
+                                if (!salesIncludeItem) return sum + q * (Number(i.rate) || 0);
+                                const gross = grossLineOf(i);
+                                const share = grossAllItems > 0 ? (gross / grossAllItems) * expForeign : 0;
+                                return sum + round3(Math.max(0, gross - share));
+                            }, 0);
                             row = buildRow(doc, d, { amtIn: isInward ? itemAmt : 0, amtOut: isOutward ? itemAmt : 0, foreignIn: 0, foreignOut: 0 });
                             // ✅ Stop here for item ledger to prevent extra rows/expenses
                             if (row) allTx.push(row);
@@ -27706,17 +27864,25 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                         }
                     }
                     else if (docType === 'mfg') {
+                        // The amount saved on each manufacturing line is authoritative - a negotiated /
+                        // BOM value is often NOT exactly qty x rate (11,728.56 saved vs 5,145 x 2.28).
+                        // Only fall back to qty x rate when the line carries no amount.
+                        const mfgLineValue = (i) => {
+                            const stored = Number(i.total);
+                            return Number.isFinite(stored) && stored !== 0 ? stored : (Number(i.quantity) || 0) * (Number(i.rate) || 0);
+                        };
+                        const mfgSum = (arr) => (arr || []).reduce((acc, i) => acc + mfgLineValue(i), 0);
                         // Calculate total value if missing
-                        const mfgValue = safeNum(d.totalProducedValue) || (d.produced || []).reduce((acc, i) => acc + (Number(i.quantity) * Number(i.rate)), 0);
+                        const mfgValue = safeNum(d.totalProducedValue) || mfgSum(d.produced);
 
                         if (activeFilter.type === 'item') {
                             // Check Produced (IN / DEBIT)
                             const producedMatches = d.produced?.filter(i => i.productId === activeFilter.id) || [];
-                            const producedVal = producedMatches.reduce((acc, i) => acc + (Number(i.quantity) * Number(i.rate)), 0);
+                            const producedVal = mfgSum(producedMatches);
 
                             // Check Consumed (OUT / CREDIT)
                             const consumedMatches = d.consumed?.filter(i => i.productId === activeFilter.id) || [];
-                            const consumedVal = consumedMatches.reduce((acc, i) => acc + (Number(i.quantity) * Number(i.rate)), 0);
+                            const consumedVal = mfgSum(consumedMatches);
 
                             if (producedMatches.length > 0 || consumedMatches.length > 0) {
                                 const pQty = producedMatches.reduce((acc, i) => acc + Number(i.quantity), 0);
@@ -28031,7 +28197,12 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                     if (matchedItems.length > 0) {
                         const q = matchedItems.reduce((acc, i) => acc + (Number(i.quantity || i.qty || 0) || 0), 0);
                         const totalItemVal = matchedItems.reduce((acc, i) => acc + ((Number(i.quantity || i.qty || 0) || 0) * (Number(i.rate) || 0)), 0);
-                        const r = q > 0 ? (totalItemVal / q) : 0;
+                        // Sales with the expenses inside the rates: show the NET rate, taken from the
+                        // net amount the register row already carries.
+                        const netRowVal = (t.type === 'sales' && t.salesExpenseMode === 'include')
+                            ? safeNum(t.amountOut || 0)
+                            : 0;
+                        const r = q > 0 ? ((netRowVal > 0 ? netRowVal : totalItemVal) / q) : 0;
 
                         // Check Invoice Type consistency
                         const isInward = ['purchase', 'purchase_apt', 'sales_return', 'credit_note'].includes(t.type);
@@ -28477,7 +28648,13 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
         } else {
             for (const r of src) {
                 const items = Array.isArray(r.subItems) ? r.subItems : [];
-                const val = safeNum(r.displayIn) + safeNum(r.displayOut);
+                let val = safeNum(r.displayIn) + safeNum(r.displayOut);
+                // Sales with the expenses INCLUDED in the rates: the item-wise register shows the
+                // NET sales value (expense already taken out), while the sales register keeps the
+                // gross (net sales + expenses).
+                if (r.type === 'sales' && r.salesExpenseMode === 'include') {
+                    val = round3(Math.max(0, val - safeNum(r.addlExpValueBase)));
+                }
 
                 if (items.length === 0) {
                     // Keep the grand total reconciling with the register.
