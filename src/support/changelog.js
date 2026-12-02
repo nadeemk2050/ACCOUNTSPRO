@@ -28,6 +28,17 @@ export const CHANGE_KINDS = {
 
 export const CHANGELOG = [
     {
+        version: '2.8.35',
+        date: '2026-12-02',
+        title: 'Sales register shows the net sales value and the net rate',
+        items: [
+            { kind: 'fix', text: 'Sales register: the AMOUNT column now shows the NET sales value (the goods value, without the additional expenses and without VAT), and the RATE column is calculated from it - 12,334.50 / 5,290 = 2.332, instead of showing the old gross rate 2.450 beside a net amount.' },
+            { kind: 'fix', text: 'The net value is worked out from the item lines themselves, so vouchers saved by earlier versions show the same figures as new ones - nothing has to be re-saved.' },
+            { kind: 'improve', text: 'The P&L reads that same net sales figure, and the expenses stay on the CR of the expense ledger only. The customer ledger still shows the full grand total receivable.' },
+            { kind: 'fix', text: 'Sales voucher footer now reads NET SALES for both expense methods (include in rate, or add with rate), instead of SUB TOTAL.' }
+        ]
+    },
+    {
         version: '2.8.34',
         date: '2026-12-02',
         title: 'Net sales total, clearer expense choices and solid manufacturing values',

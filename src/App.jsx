@@ -2120,6 +2120,42 @@ const purchaseSupplierBase = (d, baseVal, addlExpBase) => {
     return baseVal;
 };
 
+// ─── SALES NET VALUE — the figure the sales register and the P&L carry ───────
+//   Sales revenue is the NET sale: the goods value without the additional expenses
+//   (whichever method was used) and without VAT. The expenses never ride inside sales;
+//   they reach the books through the CR of the expense ledger only.
+//   Derived from the ITEM LINES, so vouchers saved by any older build give the same
+//   answer as ones saved today (an old voucher kept its expense out of the grand total).
+const salesNetValue = (d, baseVal) => {
+    if (!d) return Number(baseVal) || 0;
+    const t = d.type;
+    if (t !== 'sales' && t !== 'sales_reg_apt' && t !== 'sales_unreg_apt') return Number(baseVal) || 0;
+    // Fast path: the voucher stored exactly this figure when it was saved.
+    const stored = Number(d.netSalesTotal);
+    if (Number.isFinite(stored) && stored > 0) return round3(stored);
+    const rate = Number(d.exchangeRate) || 1;
+    const exp = (Number(d.addlExpTotal) || 0) * rate;
+    const include = d.salesExpenseMode === 'include';
+    const items = Array.isArray(d.items) ? d.items.filter(i => (Number(i.quantity || i.qty) || 0) > 0) : [];
+    if (items.length > 0) {
+        const gross = items.reduce((s, i) => {
+            const q = Number(i.quantity || i.qty) || 0;
+            const r = Number(i.rate) || 0;
+            const orig = Number(i.originalRate) || 0;
+            // A line saved with the expense merged keeps the original (gross) rate beside
+            // the reduced one - that original rate is the goods value for this line.
+            if (orig > 0 && Math.abs(r - orig) > 0.0005) return s + q * orig;
+            const lineTotal = Number(i.total);
+            return s + (Number.isFinite(lineTotal) && lineTotal !== 0 ? lineTotal : q * r);
+        }, 0);
+        return Math.max(0, round3(gross - (include ? exp : 0)));
+    }
+    // No item lines at all (service voucher): back the expenses and VAT out of the total.
+    const total = Number(baseVal) || 0;
+    const tax = Number(d.taxAmount) || 0;
+    return Math.max(0, round3(total - tax - (include ? exp : 0)));
+};
+
 // --- LIVE CURRENCY INPUT COMPONENT ---
 const CurrencyInput = ({ value, onChange, placeholder, className, disabled }) => {
     // Helper to add commas
@@ -19883,7 +19919,7 @@ const InvoiceModal = (props) => {
                     // Marks the voucher as "expense already applied on screen" and stores the net sales
                     // figure, so reopening shows the same effect and reports never have to guess.
                     salesExpenseApplied: voucherType === 'sales' && salesExpenseMode === 'include' ? true : null,
-                    netSalesTotal: voucherType === 'sales' && salesExpenseMode === 'include' ? totals.netSalesTotal : null,
+                    netSalesTotal: voucherType === 'sales' ? totals.netSalesTotal : null,
                     totalAmount: totals.grandTotalBase,
                     foreignTotal: totals.grandTotalForeign,
                     currencySymbol: currencies.find(c => c.id === formData.currencyId)?.symbol || currencySymbol,
@@ -21373,8 +21409,8 @@ const InvoiceModal = (props) => {
                             QTY: <span className="text-slate-800">{format3(totals.totalQty)}</span>
                         </span>
                         <span className="w-px h-4 bg-slate-300 shrink-0" />
-                        <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide shrink-0">{totals.salesInclude ? 'NET SALES TOTAL' : 'SUB TOTAL'}</span>
-                        <span className="text-[11px] font-black text-slate-700 font-mono shrink-0">{format3(totals.salesInclude ? totals.netSalesTotal : totals.itemsTotal)} <span className="text-slate-400">{currentSym}</span></span>
+                        <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide shrink-0">{voucherType === 'sales' ? 'NET SALES' : 'SUB TOTAL'}</span>
+                        <span className="text-[11px] font-black text-slate-700 font-mono shrink-0">{format3(voucherType === 'sales' ? totals.netSalesTotal : totals.itemsTotal)} <span className="text-slate-400">{currentSym}</span></span>
                         {totals.addlExpTotal > 0 && (<>
                             <span className="w-px h-4 bg-slate-300 shrink-0" />
                             <span className="text-[10px] font-black text-orange-600 uppercase tracking-wide shrink-0">EXP</span>
@@ -21567,7 +21603,7 @@ const InvoiceModal = (props) => {
                                                     </li>
                                                     <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
                                                         <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
-                                                        <span><b className="text-slate-800">NET SALES TOTAL</b> shows <b className="text-slate-800">sales - expenses</b> (the real item price) for perfect reporting, and the <b className="text-slate-800">item ledger</b> gets each item's net sales value.</span>
+                                                        <span><b className="text-slate-800">NET SALES</b> shows <b className="text-slate-800">sales - expenses</b> (the real item price) and carries straight into the <b className="text-slate-800">sales register</b> and the <b className="text-slate-800">P&amp;L</b>, and the <b className="text-slate-800">item ledger</b> gets each item's net sales value.</span>
                                                     </li>
                                                     <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
                                                         <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
@@ -21575,7 +21611,7 @@ const InvoiceModal = (props) => {
                                                     </li>
                                                     <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
                                                         <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
-                                                        <span>The <b className="text-slate-800">sales register</b> also shows that grand total, because the sales register always carries the gross sales value.</span>
+                                                        <span>The <b className="text-slate-800">sales register</b> will also show the <b className="text-slate-800">net sales only</b>, because the expenses will be shown in the <b className="text-slate-800">CR of the expenses ledger</b> only.</span>
                                                     </li>
                                                     <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
                                                         <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0"></span>
@@ -21626,11 +21662,11 @@ const InvoiceModal = (props) => {
                                                     </li>
                                                     <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
                                                         <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-green-500 shrink-0"></span>
-                                                        <span>The expense is added to the net sales to build the <b className="text-slate-800">invoice grand total</b>; the item rates stay exactly as entered.</span>
+                                                        <span>The voucher shows <b className="text-slate-800">NET SALES</b> (not sub total) - that is the figure the <b className="text-slate-800">sales register</b> and the <b className="text-slate-800">P&amp;L</b> carry. The expense is added on top only to build the <b className="text-slate-800">invoice grand total</b>; the item rates stay exactly as entered.</span>
                                                     </li>
                                                     <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
                                                         <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-green-500 shrink-0"></span>
-                                                        <span><b className="text-slate-800">Customer ledger</b> and <b className="text-slate-800">sales register</b> both show the same grand total (net sales + expenses).</span>
+                                                        <span><b className="text-slate-800">Customer ledger</b> shows the grand total (net sales + expenses), while the <b className="text-slate-800">sales register</b> shows the net sales only - the expenses are shown in the <b className="text-slate-800">CR of the expenses ledger</b>.</span>
                                                     </li>
                                                     <li className="flex gap-2 text-[11px] text-slate-600 leading-relaxed">
                                                         <span className="mt-[5px] w-1.5 h-1.5 rounded-full bg-green-500 shrink-0"></span>
@@ -27442,10 +27478,6 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                         rate: Number(i.rate || 0),
                         netAmount: i.netAmount !== undefined && i.netAmount !== null && i.netAmount !== '' ? Number(i.netAmount) : null
                     })),
-                    // Keep the expense context on the row so the item-wise summary can show the NET
-                    // sales value for vouchers whose expenses sit inside the rates. Stored in the
-                    // voucher's BASE currency, the same unit the register amounts use.
-                    addlExpValueBase: round3(safeNum(d.addlExpTotal || 0) * safeNum(d.exchangeRate || 1)),
                     salesExpenseMode: d.salesExpenseMode || null,
                     amountIn: extra.amtIn || 0, amountOut: extra.amtOut || 0,
                     qtyIn: extra.qtyIn || 0, qtyOut: extra.qtyOut || 0,
@@ -27568,8 +27600,10 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                 let finalRateOut = 0;
 
                                 if (activeFilter.type === 'sales') {
-                                    // Sales Register shows subtotal (net of tax) — tax is not our revenue
-                                    const salesNetAmt = amt - safeNum(d.taxAmount || 0);
+                                    // Sales Register carries the NET sales value: VAT and the additional
+                                    // expenses are stripped out (the expenses are booked through the CR of
+                                    // the expense ledger). This is the figure the P&L reads as revenue.
+                                    const salesNetAmt = salesNetValue(d, amt);
                                     const salesNetRate = totalQty > 0 ? salesNetAmt / totalQty : 0;
                                     finalAmtIn = 0; finalAmtOut = salesNetAmt;
                                     finalQtyIn = 0; finalQtyOut = totalQty;
@@ -28224,8 +28258,17 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             } else if (['purchase', 'sales'].includes(filter.type)) {
                 if (t.subItems) {
                     const q = t.subItems.reduce((acc, i) => acc + (Number(i.quantity || i.qty || 0) || 0), 0);
-                    if (filter.type === 'purchase') { dQtyIn = q; qtyInTotal += q; if (t.subItems.length === 1) dRateIn = t.subItems[0].rate; }
-                    else { dQtyOut = q; qtyOutTotal += q; if (t.subItems.length === 1) dRateOut = t.subItems[0].rate; }
+                    if (filter.type === 'purchase') {
+                        dQtyIn = q; qtyInTotal += q;
+                        if (t.subItems.length === 1) dRateIn = t.subItems[0].rate;
+                    } else {
+                        dQtyOut = q; qtyOutTotal += q;
+                        // The sales register shows the NET rate: the row amount (already net of the
+                        // additional expenses) divided by the quantity. Using the item's own rate
+                        // here would put the gross rate back beside a net amount.
+                        if (q > 0) dRateOut = Math.abs(safeNum(t.amountOut) || 0) / q;
+                        else if (t.subItems.length === 1) dRateOut = t.subItems[0].rate;
+                    }
                 }
             }
 
@@ -28648,13 +28691,9 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
         } else {
             for (const r of src) {
                 const items = Array.isArray(r.subItems) ? r.subItems : [];
-                let val = safeNum(r.displayIn) + safeNum(r.displayOut);
-                // Sales with the expenses INCLUDED in the rates: the item-wise register shows the
-                // NET sales value (expense already taken out), while the sales register keeps the
-                // gross (net sales + expenses).
-                if (r.type === 'sales' && r.salesExpenseMode === 'include') {
-                    val = round3(Math.max(0, val - safeNum(r.addlExpValueBase)));
-                }
+                // The register row already carries the NET sales value (VAT and expenses stripped),
+                // so the item-wise summary splits that same figure across the items.
+                const val = safeNum(r.displayIn) + safeNum(r.displayOut);
 
                 if (items.length === 0) {
                     // Keep the grand total reconciling with the register.
@@ -38961,8 +39000,9 @@ const FinancialReportsModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                         });
                     }
 
-                    // Sales Account (Net) = subtotal only, excluding tax (same as Sales Register)
-                    if (d.type === 'sales' || d.type === 'sales_reg_apt' || d.type === 'sales_unreg_apt') totalSales += (grandTotal - tax);
+                    // Sales Account (Net) = the net sale only: VAT and the additional expenses are
+                    // excluded, exactly as the sales register shows it. This figure feeds the P&L.
+                    if (d.type === 'sales' || d.type === 'sales_reg_apt' || d.type === 'sales_unreg_apt') totalSales += salesNetValue(d, grandTotal);
                     if (d.type === 'purchase' || d.type === 'purchase_apt') {
                         const purePurchase = grandTotal - tax - docDirectExp;
                         totalPurchases += purePurchase;
