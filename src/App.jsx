@@ -170,6 +170,11 @@ import EditToolsModal from './EditToolsModal.jsx';
 import { resolveStoredImages } from './storageAsset';
 import { usePackageLabel, setPackageLabel, packageLabelFromProfile, getPackageLabelSingular, syncPackageLabelForCompany } from './packageLabel';
 import { HDPE100_PE_PIPE_GROUPS, getHdpe100Rows, hdpe100RowKey, hdpe100RowLabel, findHdpe100Row, defaultHdpe100Length, hdpe100PieceWeight } from './hdpe100PipeData';
+import { APP_VERSION, isNewerVersion } from './appVersion';
+import { CHANGELOG as APP_CHANGELOG } from './support/changelog';
+
+// Newest release notes — used by the header "What's New" panel.
+const LATEST_CHANGELOG = (APP_CHANGELOG && APP_CHANGELOG[0]) || null;
 
 // Helper for Column Names (A, B, ... AA, AB) without needing jspreadsheet lib
 const getColumnName = (index) => {
@@ -875,7 +880,7 @@ const FeatureCatalogueModal = ({ isOpen, onClose }) => {
                     <div className="flex gap-4 mt-6 relative z-10">
                         <div className="bg-[#8b0000]/5 px-4 py-2 rounded-lg border border-[#8b0000]/10 flex items-center gap-3">
                             <span className="text-[9px] font-black text-[#8b0000]/40 uppercase tracking-widest">Version</span>
-                            <span className="text-xs font-black text-[#8b0000]">2.8.33 (October 2026)</span>
+                            <span className="text-xs font-black text-[#8b0000]">{APP_VERSION} (December 2026)</span>
                         </div>
                         <div className="bg-[#b8860b]/5 px-4 py-2 rounded-lg border border-[#b8860b]/10 flex items-center gap-3">
                             <span className="text-[9px] font-black text-[#b8860b]/40 uppercase tracking-widest">{PLATFORM_ID.suffix} Build</span>
@@ -930,7 +935,7 @@ const FeatureCatalogueModal = ({ isOpen, onClose }) => {
                 </div>
 
                 <div className="p-6 bg-white border-t flex flex-col md:flex-row gap-4 justify-between items-center relative">
-                    <div className="text-[10px] font-bold text-[#cbd5e1] uppercase tracking-widest hidden lg:block">Accpro {PLATFORM_ID.suffix} v2.8.33</div>
+                    <div className="text-[10px] font-bold text-[#cbd5e1] uppercase tracking-widest hidden lg:block">Accpro {PLATFORM_ID.suffix} v{APP_VERSION}</div>
                     
                     <div className="flex flex-col sm:flex-row gap-3 w-full md:w-auto">
                         <button 
@@ -954,7 +959,7 @@ const FeatureCatalogueModal = ({ isOpen, onClose }) => {
                         </button>
                     </div>
 
-                    <div className="text-[10px] font-bold text-[#cbd5e1] uppercase tracking-widest hidden md:block lg:hidden">v2.8.33</div>
+                    <div className="text-[10px] font-bold text-[#cbd5e1] uppercase tracking-widest hidden md:block lg:hidden">v{APP_VERSION}</div>
                 </div>
             </div>
         </Modal>
@@ -6821,7 +6826,7 @@ const SummaryTable = memo(function SummaryTable({ rows, totals, truncated, title
 
 export default function App() {
 
-    const SYSTEM_VERSION = "2.8.33";
+    const SYSTEM_VERSION = APP_VERSION;
     const IDLE_WARNING_SECONDS = 50;
     const LAST_ACTIVITY_STORAGE_KEY = 'nadtally_last_activity_ts';
 
@@ -8528,7 +8533,7 @@ export default function App() {
                 if (data.current_version) {
                     setLatestRemoteVer(data.current_version);
                     // Silently refresh web users if force_update is on and version is different
-                    if (data.current_version !== SYSTEM_VERSION && data.force_update) {
+                    if (isNewerVersion(data.current_version, SYSTEM_VERSION) && data.force_update) {
                        console.warn("[UPDATE] Force update triggered from Firestore.");
                        handleRefreshApp();
                     }
@@ -12477,7 +12482,7 @@ export default function App() {
     return (
         <div className="min-h-screen bg-slate-50 font-sans text-slate-800">
             {/* 🚀 New Update Banner */}
-            {latestRemoteVer !== SYSTEM_VERSION && (
+            {isNewerVersion(latestRemoteVer, SYSTEM_VERSION) && (
                 <div className="bg-[#1e3264] text-white px-2 py-2 flex items-center justify-between shadow-xl animate-in slide-in-from-top duration-500 sticky top-0 z-[1000] border-b border-white/10">
                     <div className="flex items-center gap-3 ml-4">
                         <div className="bg-emerald-500/20 p-1.5 rounded-full animate-pulse border border-emerald-500/30">
@@ -12550,7 +12555,7 @@ export default function App() {
                             `} style={{ fontFamily: "'Outfit', sans-serif" }}>
                                 {PLATFORM_ID.suffix}
                             </span>
-                            <span className="text-[11px] font-black text-amber-300 italic drop-shadow-sm ml-1">v 2.8.33</span>
+                            <span className="text-[11px] font-black text-amber-300 italic drop-shadow-sm ml-1">v {APP_VERSION}</span>
                         </div>
                         {displayCompanyName && (
                             <div className="flex items-center gap-2 mt-0.5 ml-0.5">
@@ -15800,7 +15805,7 @@ export default function App() {
                             <div>
                                 <div className="text-xs font-bold text-blue-400 uppercase tracking-widest leading-tight">Current Version</div>
                                 <div className="text-xl font-black text-blue-900 leading-tight">v {SYSTEM_VERSION} (Current)</div>
-                                {latestRemoteVer !== SYSTEM_VERSION && (
+                                {isNewerVersion(latestRemoteVer, SYSTEM_VERSION) && (
                                     <div className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-600 text-[8px] font-black uppercase px-2 py-0.5 rounded-full border border-emerald-100 mt-1 animate-pulse">
                                         <Zap size={8} fill="currentColor" /> v{latestRemoteVer} Available
                                     </div>
@@ -15808,22 +15813,23 @@ export default function App() {
                             </div>
                         </div>
 
-                        {/* Recent Updates History */}
+                        {/* Recent Updates History — reads the same changelog the
+                            support centre uses, so it can never go stale again. */}
                         <div className="mt-4 border-t border-slate-100 pt-3">
-                            <h5 className="text-[10px] font-black text-slate-400 uppercase mb-2 tracking-widest px-1">What's New in v 2.8.33</h5>
+                            <h5 className="text-[10px] font-black text-slate-400 uppercase mb-2 tracking-widest px-1">What's New in v {APP_VERSION}</h5>
                             <div className="bg-slate-50 p-3 rounded-lg border border-slate-100 space-y-2">
-                                <div className="flex gap-2 text-[10px] font-bold text-slate-600">
-                                    <div className="w-1.5 h-1.5 rounded-full bg-blue-500 mt-1 shrink-0" />
-                                    <p>Integrated Secure Password Prompt for data protection.</p>
-                                </div>
-                                <div className="flex gap-2 text-[10px] font-bold text-slate-600">
-                                    <div className="w-1.5 h-1.5 rounded-full bg-green-500 mt-1 shrink-0" />
-                                    <p>Multi-Platform Identity: ACCPRO ELITE & CLOUD Engine Selection.</p>
-                                </div>
-                                <div className="flex gap-2 text-[10px] font-bold text-slate-600">
-                                    <div className="w-1.5 h-1.5 rounded-full bg-indigo-500 mt-1 shrink-0" />
-                                    <p>Live Version Check & Real-time Update Notifications.</p>
-                                </div>
+                                {(LATEST_CHANGELOG?.items || []).map((item, i) => (
+                                    <div key={i} className="flex gap-2 text-[10px] font-bold text-slate-600">
+                                        <div className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${item.kind === 'fix' ? 'bg-rose-500' : item.kind === 'new' ? 'bg-blue-500' : item.kind === 'security' ? 'bg-violet-500' : 'bg-green-500'}`} />
+                                        <p>{item.text}</p>
+                                    </div>
+                                ))}
+                                {(!LATEST_CHANGELOG?.items || LATEST_CHANGELOG.items.length === 0) && (
+                                    <div className="flex gap-2 text-[10px] font-bold text-slate-500">
+                                        <div className="w-1.5 h-1.5 rounded-full bg-slate-300 mt-1 shrink-0" />
+                                        <p>No release notes recorded for this build.</p>
+                                    </div>
+                                )}
                             </div>
                         </div>
 

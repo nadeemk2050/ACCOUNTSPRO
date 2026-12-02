@@ -1,3 +1,4 @@
+import { APP_VERSION } from './appVersion';
 import React, { useState, useEffect, useCallback } from 'react';
 import { getLicenseDoc, updateLicenseDoc, findLicenseByCredentials } from './licenseFirebase';
 import { auth, db } from './firebase';
@@ -449,7 +450,7 @@ function LicenseProfileModal({ licenseInfo, onClose, onDeactivate, mode }) {
     );
 }
 
-const SYSTEM_VERSION = '2.8.33';
+const SYSTEM_VERSION = APP_VERSION;
 const EDU_KEY = 'nadtally_edu_v1';
 
 export default function LicenseGate({ children }) {

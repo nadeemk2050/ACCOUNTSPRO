@@ -3,6 +3,7 @@
  * Supporting Day Book, Ledgers, Registers, Summaries, and Entity Lists.
  */
 
+import { APP_VERSION } from './appVersion';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -838,7 +839,7 @@ const ReportsV2 = ({
                 <div className="flex items-center gap-3 opacity-60">
                     <span className="uppercase tracking-[0.2em]">{effectiveName || 'Admin'}</span>
                     <span className="bg-white/20 h-4 w-[1px]"></span>
-                    <span>v2.8.33</span>
+                    <span>v{APP_VERSION}</span>
                 </div>
             </div>
             </div>

@@ -1,3 +1,4 @@
+import { APP_VERSION } from './appVersion';
 import React from 'react';
 import { X, BookOpen, Command, Keyboard, Zap, FileText } from 'lucide-react';
 
@@ -78,7 +79,7 @@ const UserManualModal = ({ isOpen, onClose }) => {
 
         {/* Footer */}
         <div className="p-4 border-t bg-slate-50 text-center text-xs text-slate-400">
-          v2.8.33 accpro Accounting System • Press 'Esc' to close
+          v{APP_VERSION} accpro Accounting System • Press 'Esc' to close
         </div>
       </div>
     </div>
