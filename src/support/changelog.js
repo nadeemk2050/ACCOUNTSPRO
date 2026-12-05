@@ -28,6 +28,17 @@ export const CHANGE_KINDS = {
 
 export const CHANGELOG = [
     {
+        version: '2.8.37',
+        date: '2026-12-05',
+        title: 'Purchase register and P&L use the exact net purchase value',
+        items: [
+            { kind: 'fix', text: 'Purchase voucher footer now shows MATERIAL VALUE, NET PURCHASE and GRAND TOTAL. NET PURCHASE is the item value plus the expenses merged into the rates. The GRAND TOTAL depends on the expense choice: expenses paid by others stay out of it (item value + VAT only), while expenses payable to this same supplier are included (item value + expenses + VAT).' },
+            { kind: 'fix', text: 'Purchase Register now shows NET PURCHASE and EFF. RATE. NET PURCHASE is the goods value plus the expenses merged into the rates (VAT excluded), and EFF. RATE is that value divided by the quantity - for example 9,964.000 / 11,080 = 0.899 instead of the old 0.800.' },
+            { kind: 'fix', text: 'Profit & Loss: (+) PURCHASES (NET) is now calculated from the same net purchase value as the Purchase Register, so both show exactly the same total for the selected period.' },
+            { kind: 'improve', text: 'The word "Sub Total" is renamed "Net Purchase" on the purchase voucher, the Purchase Register and the breakup views.' }
+        ]
+    },
+    {
         version: '2.8.36',
         date: '2026-12-02',
         title: 'P&L expenses read debit − credit, plus a new expense report',

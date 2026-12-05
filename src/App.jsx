@@ -2161,6 +2161,80 @@ const salesNetValue = (d, baseVal) => {
     return Math.max(0, round3(total - tax - (include ? exp : 0)));
 };
 
+// ─── PURCHASE NET VALUE — the figure the purchase register carries ────────────
+//   Net purchase = goods value + the additional expenses when they are merged into
+//   the item rates ('supplier' or 'others' mode), with VAT left out. In the
+//   "recorded only" mode ('') the expense never touches the rates or the purchase
+//   cost, so it is excluded. The expense is counted exactly once: in 'supplier'
+//   mode the saved line already carries it (originalRate keeps the goods rate
+//   beside it), while in 'others' mode the goods line is untouched and the expense
+//   total is added. Derived from the item lines, so old and new vouchers agree.
+const purchaseNetValue = (d, baseVal, addlExpBase) => {
+    if (!d) return Number(baseVal) || 0;
+    const rate = Number(d.exchangeRate) || 1;
+    const exp = (addlExpBase !== undefined && addlExpBase !== null)
+        ? Number(addlExpBase) || 0
+        : (Number(d.addlExpTotal) || 0) * rate;
+    // '' = recorded only, never merged into the rates → not part of the purchase cost.
+    const includeExp = d.addlExpMode !== '';
+    const items = Array.isArray(d.items) ? d.items.filter(i => (Number(i.quantity || i.qty) || 0) > 0) : [];
+    if (items.length > 0) {
+        const goodsForeign = items.reduce((s, i) => {
+            const q = Number(i.quantity || i.qty) || 0;
+            const orig = Number(i.originalRate) || 0;
+            const lineTotal = Number(i.total);
+            // A 'supplier' line saved with the expense merged keeps the goods rate in
+            // originalRate; otherwise the line amount already is the goods value.
+            if (orig > 0) return s + q * orig;
+            if (Number.isFinite(lineTotal) && lineTotal !== 0) return s + lineTotal;
+            return s + q * (Number(i.rate) || 0);
+        }, 0);
+        return round3(Math.max(0, goodsForeign * rate + (includeExp ? exp : 0)));
+    }
+    // No item lines: the supplier amount already contains the expense in 'supplier'
+    // mode, so add it back only when the goods amount excludes it ('others'/legacy),
+    // then take VAT out of the goods value.
+    const taxBase = (Number(d.taxAmount) || 0) * rate;
+    const supplier = purchaseSupplierBase(d, Number(baseVal) || 0, exp);
+    const goodsBase = supplier - taxBase;
+    const addExpHere = d.addlExpMode === 'others' || d.addlExpMode === null || d.addlExpMode === undefined;
+    return round3(Math.max(0, goodsBase + (addExpHere ? exp : 0)));
+};
+
+// ─── STOCK MOVEMENT VALUE — must equal the Item Ledger's line value ───────────
+//   When a sale keeps its additional expenses inside the item rates
+//   (salesExpenseMode === 'include'), the Item Ledger values the line at the
+//   NET goods value: the gross line less that line's share of the voucher
+//   expenses. The Stock Summary used the raw line rate here, which is why its
+//   OUTWARDS VALUE disagreed with the same item's ledger.
+const stockMovementLineValue = (d, item) => {
+    const q = Number(item?.quantity || item?.qty || 0) || 0;
+    const rate = Number(item?.rate) || 0;
+    if (!d || d.type !== 'sales' || d.salesExpenseMode !== 'include') return q * rate;
+
+    const grossRateOf = (x) => {
+        const orig = Number(x.originalRate) || 0;
+        const r = Number(x.rate) || 0;
+        return (orig > 0 && Math.abs(r - orig) > 0.0005) ? orig : r;
+    };
+    const grossLineOf = (x) => (Number(x.quantity || x.qty || 0) || 0) * grossRateOf(x);
+    const grossAllItems = (d.items || []).reduce((sum, x) => sum + grossLineOf(x), 0);
+    const expForeign = Number(d.addlExpTotal) || 0;
+    const gross = grossLineOf(item);
+    const share = grossAllItems > 0 ? (gross / grossAllItems) * expForeign : 0;
+    return round3(Math.max(0, gross - share));
+};
+
+// Manufacturing lines carry the authoritative value in `total` (a negotiated /
+// BOM value can differ from qty x rate). The Item Ledger reads it that way, so
+// the Stock Summary must too.
+const stockMfgLineValue = (item) => {
+    const stored = Number(item?.total);
+    return Number.isFinite(stored) && stored !== 0
+        ? stored
+        : (Number(item?.quantity) || 0) * (Number(item?.rate) || 0);
+};
+
 // --- LIVE CURRENCY INPUT COMPONENT ---
 const CurrencyInput = ({ value, onChange, placeholder, className, disabled }) => {
     // Helper to add commas
@@ -19401,6 +19475,16 @@ const InvoiceModal = (props) => {
         // ✅ NEW: Sum Additional Expenses
         const addlExpTotal = round3(addlExpenses.reduce((sum, exp) => sum + Number(exp.amount || 0), 0));
 
+        // 📦 MATERIAL VALUE — the goods only, before any additional expense is merged in.
+        //    A line reopened from a 'supplier' voucher keeps the goods rate in originalRate
+        //    while its saved amount already carries the expense, so prefer the original rate.
+        const materialValue = round3(items.reduce((sum, it) => {
+            const q = Number(it.quantity) || 0;
+            const orig = Number(it.originalRate) || 0;
+            const lineTotal = Number(it.total) || 0;
+            return sum + (orig > 0 && q > 0 ? orig * q : lineTotal);
+        }, 0));
+
         let taxAmount = 0;
         // Tax applies when a tax master is selected OR a percentage/amount was entered — so
         // typing the tax amount directly (which fills the percentage) still adds the tax.
@@ -19440,9 +19524,22 @@ const InvoiceModal = (props) => {
         const rate = Number(formData.exchangeRate) || 1;
         const grandTotalBase = round3(grandTotalForeign * rate);
 
+        // Purchase footer figures (display only — the saved voucher value is unchanged):
+        //   NET PURCHASE = material + additional expenses (only when they are merged into
+        //                  the item rates; "recorded only" expenses never touch the cost)
+        //   GRAND TOTAL  = material + VAT, plus the expenses only when they are payable
+        //                  to this same supplier (then the supplier account owes them too)
+        const purchaseNetTotal = round3(materialValue + (addlExpMode !== '' ? addlExpTotal : 0));
+        const purchaseGrandTotal = round3(materialValue + (addlExpToSupplier ? addlExpTotal : 0) + taxAmount);
+        const purchaseGrandTotalBase = round3(purchaseGrandTotal * rate);
+
         return { 
             itemsTotal: netItemsTotal,
             itemsTotalGross: round3(itemsTotal),
+            materialValue,
+            purchaseNetTotal,
+            purchaseGrandTotal,
+            purchaseGrandTotalBase,
             netSalesTotal,
             salesInclude: salesIncludeNow,
             taxBase: taxBaseTotal,
@@ -19457,7 +19554,7 @@ const InvoiceModal = (props) => {
             // needs to know whether to print (and include) that expense total line. Default: yes.
             addExpenseToTotal: printOptions.addExpenseToTotal !== false
         };
-    }, [items, invExpenses, enableTax, selectedTaxId, voucherType, affectRates, taxRates, formData.exchangeRate, taxPercent, addlExpenses, salesExpenseMode, printOptions.addExpenseToTotal, addlExpToSupplier, expenseSplit]);
+    }, [items, invExpenses, enableTax, selectedTaxId, voucherType, affectRates, taxRates, formData.exchangeRate, taxPercent, addlExpenses, salesExpenseMode, printOptions.addExpenseToTotal, addlExpToSupplier, addlExpMode, expenseSplit]);
 
     // ── LIVE DOCUMENT PREVIEW (right-hand pane of Generate Documents) ───────
     // Builds the exact payload the download buttons use, renders it with the real PDF
@@ -21459,15 +21556,23 @@ const InvoiceModal = (props) => {
                             QTY: <span className="text-slate-800">{format3(totals.totalQty)}</span>
                         </span>
                         <span className="w-px h-4 bg-slate-300 shrink-0" />
-                        <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide shrink-0">{voucherType === 'sales' ? 'NET SALES' : 'SUB TOTAL'}</span>
-                        <span className="text-[11px] font-black text-slate-700 font-mono shrink-0">{format3(voucherType === 'sales' ? totals.netSalesTotal : totals.itemsTotal)} <span className="text-slate-400">{currentSym}</span></span>
+                        {voucherType === 'purchase' ? (<>
+                            <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide shrink-0">MATERIAL VALUE</span>
+                            <span className="text-[11px] font-black text-slate-700 font-mono shrink-0" title="Only the item value (goods), before expenses">{format3(totals.materialValue)} <span className="text-slate-400">{currentSym}</span></span>
+                            <span className="w-px h-4 bg-slate-300 shrink-0" />
+                            <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide shrink-0">NET PURCHASE</span>
+                            <span className="text-[11px] font-black text-slate-700 font-mono shrink-0" title="Material value + additional expenses merged into the rates">{format3(totals.purchaseNetTotal)} <span className="text-slate-400">{currentSym}</span></span>
+                        </>) : (<>
+                            <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide shrink-0">{voucherType === 'sales' ? 'NET SALES' : 'SUB TOTAL'}</span>
+                            <span className="text-[11px] font-black text-slate-700 font-mono shrink-0">{format3(voucherType === 'sales' ? totals.netSalesTotal : totals.itemsTotal)} <span className="text-slate-400">{currentSym}</span></span>
+                        </>)}
                         {totals.addlExpTotal > 0 && (<>
                             <span className="w-px h-4 bg-slate-300 shrink-0" />
                             <span className="text-[10px] font-black text-orange-600 uppercase tracking-wide shrink-0">EXP</span>
                             <span className="text-[11px] font-black text-orange-700 font-mono shrink-0">{format3(totals.addlExpTotal)} <span className="text-slate-400">{currentSym}</span></span>
                             {voucherType === 'purchase' && !addlExpToSupplier && (
                                 <span className="text-[9px] font-black uppercase tracking-wider text-blue-600 shrink-0">
-                                    {addlExpMode === 'others' ? '· paid by others · NOT added to the voucher value' : '· recorded only, not on this voucher'}
+                                    {addlExpMode === 'others' ? '· paid by others · in net purchase, not in grand total' : '· recorded only · not in rates or net purchase'}
                                 </span>
                             )}
                         </>)}
@@ -21492,10 +21597,18 @@ const InvoiceModal = (props) => {
                             <span className="text-[10px] font-bold text-slate-500 shrink-0">{currencySymbol}</span>
                         </>)}
                     </div>
-                    {/* Right: balance value only */}
-                    <div className="flex items-center shrink-0 border-l-2 border-slate-300 pl-5">
-                        <span className="text-[22px] font-black text-[#1a2b53] font-mono leading-none">{format3(totals.grandTotalForeign)}</span>
-                        {formData.currencyId !== 'BASE' && <span className="text-[11px] font-black text-purple-800 font-mono ml-2" title={`Base currency equivalent (${currencySymbol})`}>{currencySymbol} {format3(totals.grandTotalBase)}</span>}
+                    {/* Right: grand total (purchase shows material + expenses + VAT) */}
+                    <div className="flex items-center shrink-0 border-l-2 border-slate-300 pl-5 gap-2">
+                        {voucherType === 'purchase' && (
+                            <div className="flex flex-col items-end leading-none gap-0.5">
+                                <span className="text-[8px] font-black uppercase tracking-wider text-slate-400">GRAND TOTAL</span>
+                                <span className="text-[8px] font-bold text-slate-400" title="Material + VAT, plus expenses when payable to this supplier">
+                                    {addlExpToSupplier ? 'INCL. EXPENSES' : 'EXCL. EXPENSES'}
+                                </span>
+                            </div>
+                        )}
+                        <span className="text-[22px] font-black text-[#1a2b53] font-mono leading-none">{format3(voucherType === 'purchase' ? totals.purchaseGrandTotal : totals.grandTotalForeign)}</span>
+                        {formData.currencyId !== 'BASE' && <span className="text-[11px] font-black text-purple-800 font-mono ml-2" title={`Base currency equivalent (${currencySymbol})`}>{currencySymbol} {format3(voucherType === 'purchase' ? totals.purchaseGrandTotalBase : totals.grandTotalBase)}</span>}
                     </div>
                     {initialData?.id && (
                         <button type="button" onClick={() => { if (onDeleteTransaction) onDeleteTransaction(initialData.id, voucherType); onClose(); }} className="text-slate-400 hover:text-red-500 p-1 transition-all active:scale-90 shrink-0 ml-2" title="Delete Transaction">
@@ -27332,7 +27445,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                             if (filter.type === 'item') {
                                 const matchedItems = d.items?.filter(i => i.productId === filter.id) || [];
                                 if (matchedItems.length === 0) return;
-                                const itemVal = matchedItems.reduce((sum, i) => sum + (Number(i.quantity) * Number(i.rate)), 0);
+                                const itemVal = matchedItems.reduce((sum, i) => sum + stockMovementLineValue(d, i), 0);
                                 const itemQty = matchedItems.reduce((sum, i) => sum + Number(i.quantity), 0);
                                 const isDr = d.type === 'purchase' || d.type === 'purchase_apt' || d.type === 'sales_return' || d.type === 'credit_note';
                                 amtIn = isDr ? itemVal : 0;
@@ -27562,15 +27675,21 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                             if (it.productId !== filter.id) return;
                             const q = Number(it.quantity || 0); const r = Number(it.rate || 0);
                             if (q === 0) return;
-                            let flow = q * r; if (flow === 0) flow = q;
-                            historic.push({ date: d.date || '', qty: Math.abs(q), rate: Math.abs(r), type: flow >= 0 ? 'in' : 'out' });
+                            // Use the authoritative line value (stored total) so the opening
+                            // FIFO layers match the Stock Summary / closing valuation.
+                            const lineVal = stockMfgLineValue(it);
+                            const effRate = Math.abs(q) > 1e-12 ? Math.abs(lineVal / q) : Math.abs(r);
+                            let flow = lineVal; if (flow === 0) flow = q;
+                            historic.push({ date: d.date || '', qty: Math.abs(q), rate: effRate, type: flow >= 0 ? 'in' : 'out' });
                         });
                         (d.consumed || []).forEach(it => {
                             if (it.productId !== filter.id) return;
                             const q = Number(it.quantity || 0); const r = Number(it.rate || 0);
                             if (q === 0) return;
-                            let flow = -(q * r); if (flow === 0) flow = -q;
-                            historic.push({ date: d.date || '', qty: Math.abs(q), rate: Math.abs(r), type: flow >= 0 ? 'in' : 'out' });
+                            const lineVal = stockMfgLineValue(it);
+                            const effRate = Math.abs(q) > 1e-12 ? Math.abs(lineVal / q) : Math.abs(r);
+                            let flow = -lineVal; if (flow === 0) flow = -q;
+                            historic.push({ date: d.date || '', qty: Math.abs(q), rate: effRate, type: flow >= 0 ? 'in' : 'out' });
                         });
                     });
 
@@ -27802,31 +27921,9 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                             const isOutward = ['sales', 'sales_reg_apt', 'sales_unreg_apt', 'purchase_return', 'debit_note'].includes(d.type);
                             if (!isInward && !isOutward) return; // Ignore non-stock invoices (Proforma, etc.)
 
-                            // Sales with the expenses included in the rates: the ITEM register shows the
-                            // NET value of the line (the expense is already taken out), while the SALES
-                            // register keeps the gross (net sales + expenses). Worked out from the
-                            // voucher itself, so vouchers saved earlier correct themselves without
-                            // being opened and saved again.
-                            const salesIncludeItem = d.type === 'sales' && d.salesExpenseMode === 'include';
-                            const expForeign = salesIncludeItem ? safeNum(d.addlExpTotal || 0) : 0;
-                            // A line saved with the expense already merged keeps its original rate
-                            // beside the reduced one; a normal line is simply qty x rate.
-                            const grossRateOf = (x) => {
-                                const orig = Number(x.originalRate) || 0;
-                                const r = Number(x.rate) || 0;
-                                return (orig > 0 && Math.abs(r - orig) > 0.0005) ? orig : r;
-                            };
-                            const grossLineOf = (x) => (Number(x.quantity || x.qty || 0) || 0) * grossRateOf(x);
-                            const grossAllItems = salesIncludeItem
-                                ? (d.items || []).reduce((s, x) => s + grossLineOf(x), 0)
-                                : 0;
-                            const itemAmt = matchedItems.reduce((sum, i) => {
-                                const q = Number(i.quantity || i.qty || 0) || 0;
-                                if (!salesIncludeItem) return sum + q * (Number(i.rate) || 0);
-                                const gross = grossLineOf(i);
-                                const share = grossAllItems > 0 ? (gross / grossAllItems) * expForeign : 0;
-                                return sum + round3(Math.max(0, gross - share));
-                            }, 0);
+                            // Item value = the same helper the Stock Summary uses, so the
+                            // ledger and the summary can never disagree on the sales amount.
+                            const itemAmt = matchedItems.reduce((sum, i) => sum + stockMovementLineValue(d, i), 0);
                             row = buildRow(doc, d, { amtIn: isInward ? itemAmt : 0, amtOut: isOutward ? itemAmt : 0, foreignIn: 0, foreignOut: 0 });
                             // ✅ Stop here for item ledger to prevent extra rows/expenses
                             if (row) allTx.push(row);
@@ -27849,7 +27946,6 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                             if (isMainParty || isDaybook) {
                                 // Calculate total qty/rate for registers
                                 const totalQty = (d.items || []).reduce((acc, i) => acc + safeNum(i.quantity || i.qty), 0);
-                                const avgRate = totalQty > 0 ? amt / totalQty : 0;
                                 const isSaleType = ['sales', 'sales_reg_apt', 'sales_unreg_apt', 'debit_note', 'purchase_return'].includes(d.type);
                                 const isPurchaseType = ['purchase', 'purchase_apt', 'credit_note', 'sales_return'].includes(d.type);
 
@@ -27872,9 +27968,15 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                     finalQtyIn = 0; finalQtyOut = totalQty;
                                     finalRateIn = 0; finalRateOut = salesNetRate;
                                 } else if (activeFilter.type === 'purchase') {
-                                    finalAmtIn = amt; finalAmtOut = 0;
+                                    // Purchase Register carries the NET purchase value — goods + the
+                                    // additional expenses (the landed cost), VAT excluded — and the
+                                    // effective rate (that value / qty), so the freight/expense effect
+                                    // is visible against the item.
+                                    const netPurchaseAmt = purchaseNetValue(d, baseVal, addlExpBase);
+                                    const netPurchaseRate = totalQty > 0 ? netPurchaseAmt / totalQty : 0;
+                                    finalAmtIn = netPurchaseAmt; finalAmtOut = 0;
                                     finalQtyIn = totalQty; finalQtyOut = 0;
-                                    finalRateIn = avgRate; finalRateOut = 0;
+                                    finalRateIn = netPurchaseRate; finalRateOut = 0;
                                 }
 
                                 row = buildRow(doc, d, {
@@ -28523,7 +28625,10 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                     const q = t.subItems.reduce((acc, i) => acc + (Number(i.quantity || i.qty || 0) || 0), 0);
                     if (filter.type === 'purchase') {
                         dQtyIn = q; qtyInTotal += q;
-                        if (t.subItems.length === 1) dRateIn = t.subItems[0].rate;
+                        // Effective rate = the row's net purchase amount (goods + additional
+                        // expenses, VAT excluded) divided by the quantity.
+                        if (q > 0) dRateIn = Math.abs(safeNum(t.amountIn) || 0) / q;
+                        else if (t.subItems.length === 1) dRateIn = t.subItems[0].rate;
                     } else {
                         dQtyOut = q; qtyOutTotal += q;
                         // The sales register shows the NET rate: the row amount (already net of the
@@ -30693,7 +30798,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                     <th className="p-1.5 border-r border-slate-300 text-left w-52 cursor-pointer select-none" onClick={() => toggleSortOrder('date_asc', 'date_desc')}>PERIOD</th>
                                                     <th className="p-1.5 border-r border-slate-300 text-center w-24">VOUCHERS</th>
                                                     <th className="p-1.5 border-r border-slate-300 text-right w-28">QTY</th>
-                                                    <th className="p-1.5 border-r border-slate-300 text-right w-36">AMOUNT ({displayCurrency})</th>
+                                                    <th className="p-1.5 border-r border-slate-300 text-right w-36">{filter.type === 'purchase' ? 'NET PURCHASE' : 'AMOUNT'} ({displayCurrency})</th>
                                                     <th className="p-1.5 text-center w-20">SUMMARY</th>
                                                 </tr>
                                             </>
@@ -30753,8 +30858,8 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                                 {!hiddenCols.has('part') && <th className="p-1.5 border-r border-slate-300 text-left"><HideCol name="PARTICULARS" id="part" onHide={toggleColumn} /></th>}
                                                 {!hiddenCols.has('bags') && <th className="p-1.5 border-r border-slate-300 text-center w-16"><HideCol name="BAGS" id="bags" onHide={toggleColumn} /></th>}
                                                 {!hiddenCols.has('qty') && <th className="p-1.5 border-r border-slate-300 text-right w-28"><HideCol name="QTY" id="qty" onHide={toggleColumn} /></th>}
-                                                {!hiddenCols.has('rate') && <th className="p-1.5 border-r border-slate-300 text-right w-24"><HideCol name="RATE" id="rate" onHide={toggleColumn} /></th>}
-                                                {!hiddenCols.has('amount') && <th className="p-1.5 border-r border-slate-300 text-right w-32 cursor-pointer select-none" onClick={() => toggleSortOrder('amount_asc', 'amount_desc')}><HideCol name={`AMOUNT (${displayCurrency})`} id="amount" onHide={toggleColumn} /></th>}
+                                                {!hiddenCols.has('rate') && <th className="p-1.5 border-r border-slate-300 text-right w-24"><HideCol name={filter.type === 'purchase' ? 'EFF. RATE' : 'RATE'} id="rate" onHide={toggleColumn} /></th>}
+                                                {!hiddenCols.has('amount') && <th className="p-1.5 border-r border-slate-300 text-right w-32 cursor-pointer select-none" onClick={() => toggleSortOrder('amount_asc', 'amount_desc')}><HideCol name={filter.type === 'purchase' ? `NET PURCHASE (${displayCurrency})` : `AMOUNT (${displayCurrency})`} id="amount" onHide={toggleColumn} /></th>}
                                                 {!hiddenCols.has('due_date') && <th className="p-1.5 border-r border-slate-300 text-right w-28"><HideCol name="DUE DATE" id="due_date" onHide={toggleColumn} /></th>}
                                                 {!hiddenCols.has('payment') && <th className="p-1.5 text-right w-32"><HideCol name="PAYMENT?" id="payment" onHide={toggleColumn} /></th>}
                                             </tr>
@@ -35003,21 +35108,23 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
             allInvoices.forEach(d => {
                 if (activeLoc && d.locationId !== activeLoc) return;
 
-                const isInward = ['purchase', 'sales_return', 'credit_note'].includes(d.type);
-                const isOutward = ['sales', 'purchase_return', 'debit_note'].includes(d.type);
+                const isInward = ['purchase', 'purchase_apt', 'sales_return', 'credit_note'].includes(d.type);
+                const isOutward = ['sales', 'sales_reg_apt', 'sales_unreg_apt', 'purchase_return', 'debit_note'].includes(d.type);
                 if (!isInward && !isOutward) return;
 
                 (d.items || []).forEach(item => {
-                    const qtyRaw = Number(item.quantity || 0);
+                    const qtyRaw = Number(item.quantity || item.qty || 0);
                     const rateRaw = Number(item.rate || 0);
-                    const rate = Math.abs(rateRaw);
                     if (!item.productId || qtyRaw === 0) return;
 
-                    // Keep behavior consistent with Item Ledger:
-                    // negative line amounts (qty*rate) reverse voucher direction,
-                    // and if amount is zero, signed qty decides.
+                    // SAME value as the Item Ledger: a sale that keeps its additional
+                    // expenses inside the item rates is valued NET of that expense share.
+                    // Using the gross line rate here made OUTWARDS VALUE disagree.
+                    const lineVal = stockMovementLineValue(d, item);
+                    const rate = Math.abs(qtyRaw) > 1e-12 ? Math.abs(lineVal / qtyRaw) : Math.abs(rateRaw);
+
                     const baseSign = isInward ? 1 : -1;
-                    let signedFlow = qtyRaw * rateRaw * baseSign;
+                    let signedFlow = lineVal * baseSign;
                     if (signedFlow === 0) signedFlow = qtyRaw * baseSign;
                     movements.push({
                         seq: movementSeq++,
@@ -35036,14 +35143,16 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
                     const qtyRaw = Number(item.quantity || 0);
                     if (!item.productId || qtyRaw === 0) return;
                     const rateRaw = Number(item.rate || 0);
-                    let signedFlow = qtyRaw * rateRaw;
+                    const lineVal = stockMfgLineValue(item);
+                    const rate = Math.abs(qtyRaw) > 1e-12 ? Math.abs(lineVal / qtyRaw) : Math.abs(rateRaw);
+                    let signedFlow = lineVal;
                     if (signedFlow === 0) signedFlow = qtyRaw;
                     movements.push({
                         seq: movementSeq++,
                         date: d.date,
                         productId: item.productId,
                         qty: Math.abs(qtyRaw),
-                        rate: Math.abs(rateRaw),
+                        rate,
                         type: signedFlow >= 0 ? 'in' : 'out'
                     });
                 });
@@ -35051,14 +35160,16 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
                     const qtyRaw = Number(item.quantity || 0);
                     if (!item.productId || qtyRaw === 0) return;
                     const rateRaw = Number(item.rate || 0);
-                    let signedFlow = -(qtyRaw * rateRaw);
+                    const lineVal = stockMfgLineValue(item);
+                    const rate = Math.abs(qtyRaw) > 1e-12 ? Math.abs(lineVal / qtyRaw) : Math.abs(rateRaw);
+                    let signedFlow = -lineVal;
                     if (signedFlow === 0) signedFlow = -qtyRaw;
                     movements.push({
                         seq: movementSeq++,
                         date: d.date,
                         productId: item.productId,
                         qty: Math.abs(qtyRaw),
-                        rate: Math.abs(rateRaw),
+                        rate,
                         type: signedFlow >= 0 ? 'in' : 'out'
                     });
                 });
@@ -39254,8 +39365,6 @@ const FinancialReportsModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                 // 2. P&L Processing (In Date Range ONLY)
                 if (d.date >= range.from && d.date <= range.to) {
                     const grandTotal = safeNum(d.totalAmount || d.amount || 0);
-                    const tax = safeNum(d.taxAmount);
-                    let docDirectExp = 0;
                     const isSalesDoc = ['sales', 'sales_reg_apt', 'sales_unreg_apt'].includes(d.type);
 
                     // Expenses on the voucher are mirrored EXACTLY as the expense ledger shows them,
@@ -39279,8 +39388,10 @@ const FinancialReportsModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                     // excluded, exactly as the sales register shows it. This figure feeds the P&L.
                     if (isSalesDoc) totalSales += salesNetValue(d, grandTotal);
                     if (d.type === 'purchase' || d.type === 'purchase_apt') {
-                        const purePurchase = grandTotal - tax - docDirectExp;
-                        totalPurchases += purePurchase;
+                        // Purchases (Net) = the purchase register's net purchase for the period:
+                        // goods + the additional expenses merged into the item rates, VAT excluded.
+                        // Derived from the voucher itself so this total always matches the register.
+                        totalPurchases += purchaseNetValue(d, grandTotal);
 
                         // Indirect Exp Credit (Paid By). The additional expenses themselves are already
                         // credited above, so only a payer that is NOT one of those expense ledgers is
@@ -39458,19 +39569,23 @@ const FinancialReportsModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
 
                 // ⚠️ These two lists MUST match the Stock Summary report's, otherwise the
                 // P&L closing stock can never equal the Stock Summary closing value.
-                const isInward = ['purchase', 'sales_return', 'credit_note'].includes(d.type);
-                const isOutward = ['sales', 'purchase_return', 'debit_note'].includes(d.type);
+                const isInward = ['purchase', 'purchase_apt', 'sales_return', 'credit_note'].includes(d.type);
+                const isOutward = ['sales', 'sales_reg_apt', 'sales_unreg_apt', 'purchase_return', 'debit_note'].includes(d.type);
                 if (!isInward && !isOutward) return;
 
                 (d.items || []).forEach(item => {
                     const qtyRaw = Number(item.quantity || item.qty || 0);
                     const rateRaw = Number(item.rate || 0);
-                    const rate = Math.abs(rateRaw);
                     const pid = item.productId;
                     if (!pid || qtyRaw === 0) return;
 
+                    // Same value as the Item Ledger / Stock Summary (net of the
+                    // additional expenses when they ride inside the item rates).
+                    const lineVal = stockMovementLineValue(d, item);
+                    const rate = Math.abs(qtyRaw) > 1e-12 ? Math.abs(lineVal / qtyRaw) : Math.abs(rateRaw);
+
                     const baseSign = isInward ? 1 : -1;
-                    let signedFlow = qtyRaw * rateRaw * baseSign;
+                    let signedFlow = lineVal * baseSign;
                     if (signedFlow === 0) signedFlow = qtyRaw * baseSign;
                     movements.push({
                         seq: movementSeq++,
@@ -39491,14 +39606,16 @@ const FinancialReportsModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                     const qtyRaw = Number(item.quantity || 0);
                     if (!item.productId || qtyRaw === 0) return;
                     const rateRaw = Number(item.rate || 0);
-                    let signedFlow = qtyRaw * rateRaw;
+                    const lineVal = stockMfgLineValue(item);
+                    const rate = Math.abs(qtyRaw) > 1e-12 ? Math.abs(lineVal / qtyRaw) : Math.abs(rateRaw);
+                    let signedFlow = lineVal;
                     if (signedFlow === 0) signedFlow = qtyRaw;
                     movements.push({
                         seq: movementSeq++,
                         date: d.date,
                         productId: item.productId,
                         qty: Math.abs(qtyRaw),
-                        rate: Math.abs(rateRaw),
+                        rate,
                         type: signedFlow >= 0 ? 'in' : 'out'
                     });
                 });
@@ -39506,14 +39623,16 @@ const FinancialReportsModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                     const qtyRaw = Number(item.quantity || 0);
                     if (!item.productId || qtyRaw === 0) return;
                     const rateRaw = Number(item.rate || 0);
-                    let signedFlow = -(qtyRaw * rateRaw);
+                    const lineVal = stockMfgLineValue(item);
+                    const rate = Math.abs(qtyRaw) > 1e-12 ? Math.abs(lineVal / qtyRaw) : Math.abs(rateRaw);
+                    let signedFlow = -lineVal;
                     if (signedFlow === 0) signedFlow = -qtyRaw;
                     movements.push({
                         seq: movementSeq++,
                         date: d.date,
                         productId: item.productId,
                         qty: Math.abs(qtyRaw),
-                        rate: Math.abs(rateRaw),
+                        rate,
                         type: signedFlow >= 0 ? 'in' : 'out'
                     });
                 });
