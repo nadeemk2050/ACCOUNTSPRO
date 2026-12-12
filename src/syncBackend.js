@@ -12,6 +12,9 @@ import { getMasterDB } from './localDB.js';
  */
 
 const VPS_BASE_KEY = 'accpro_vps_base';
+// Shipped default so the VPS option works without a console step. A user (or a build)
+// can still point elsewhere with localStorage['accpro_vps_base'] or VITE_ACCPRO_VPS_URL.
+const DEFAULT_VPS_BASE = 'https://whatanagent.duckdns.org';
 const cache = new Map(); // companyId -> 'firebase' | 'vps'
 
 export const normalizeSyncBackend = (value) => (value === 'vps' ? 'vps' : 'firebase');
@@ -23,8 +26,9 @@ export const getVpsBaseUrl = () => {
         raw = (typeof localStorage !== 'undefined' && localStorage.getItem(VPS_BASE_KEY)) || '';
     } catch { raw = ''; }
     if (!raw) {
-        try { raw = (import.meta.env && import.meta.env.VITE_ACCPRO_VPS_URL) || ''; } catch { raw = ''; }
+        try { raw = (import.meta.env && import.meta.env.VITE_ACCPRO_VPS_URL) || ''; } catch (_e) { raw = ''; }
     }
+    if (!raw) raw = DEFAULT_VPS_BASE;
     return String(raw).trim().replace(/\/+$/, '');
 };
 
