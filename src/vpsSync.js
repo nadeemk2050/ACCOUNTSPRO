@@ -138,13 +138,15 @@ const toWire = (rxdoc) => {
     };
 };
 
-const pushRecords = async (companyId, docs, onProgress) => {
+const pushRecords = async (companyId, docs, onProgress, companyName = '') => {
     let uploaded = 0;
     for (let i = 0; i < docs.length; i += MAX_BATCH) {
         const chunk = docs.slice(i, i + MAX_BATCH).map(toWire);
         await request(`/api/accpro/company/${encodeURIComponent(companyId)}/records`, {
             method: 'POST',
-            body: { records: chunk }
+            // companyName lets the server create the registry row on the first batch
+            // (records are pushed before the company is registered).
+            body: { records: chunk, ...(companyName ? { companyName } : {}) }
         });
         uploaded += chunk.length;
         if (onProgress) onProgress(uploaded, docs.length);
@@ -300,7 +302,7 @@ export const makeCompanyLive = async (companyId, companyName, onProgress) => {
                     totalVouchers: stats.vouchers
                 });
             }
-        });
+        }, name);
 
         await registerCompanyLiveOnVps({
             companyId,
