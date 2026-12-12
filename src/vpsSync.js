@@ -67,7 +67,14 @@ const request = async (path, { method = 'GET', body, query } = {}) => {
             method,
             headers: {
                 'Content-Type': 'application/json',
-                ...(token ? { Authorization: `Bearer ${token}` } : {})
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                // Stable identity across PCs: the ACCPRO licence, not the per-device auth UID.
+                ...(typeof window !== 'undefined' && window.accproLicense?.email
+                    ? { 'X-Accpro-License-Email': String(window.accproLicense.email) }
+                    : {}),
+                ...(typeof window !== 'undefined' && window.accproLicense?.serialKey
+                    ? { 'X-Accpro-License-Key': String(window.accproLicense.serialKey) }
+                    : {})
             },
             body: body === undefined ? undefined : JSON.stringify(body),
             signal: controller.signal

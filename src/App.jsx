@@ -4210,6 +4210,8 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
         busy: false
     });
     const [showAllCloud, setShowAllCloud] = useState(false);
+    // Cloud Registry filter: all clouds, Firebase only, or the WHATANAGENT VPS only.
+    const [cloudBackend, setCloudBackend] = useState('all');
     const [cloudRenameDialog, setCloudRenameDialog] = useState({ open: false, co: null, value: '', busy: false });
     const [cloudDeleteDialog, setCloudDeleteDialog] = useState({
         open: false,
@@ -4239,11 +4241,12 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
     const filteredLive = useMemo(() => {
         return (Array.isArray(visibleLiveCompanies) ? visibleLiveCompanies : []).filter(co => {
             if (co.inRecycleBin) return false;
+            if (cloudBackend !== 'all' && co.syncBackend !== cloudBackend) return false;
             if (showAllCloud) return true;
             if (!myEmail && !mySerial) return true; // Show all if not logged in
-            return co.ownerEmail === myEmail || co.licenseKey === mySerial;
+            return co.ownerEmail === myEmail || co.licenseKey === mySerial || co.createdBy === mySerial;
         });
-    }, [visibleLiveCompanies, showAllCloud, myEmail, mySerial]);
+    }, [visibleLiveCompanies, showAllCloud, myEmail, mySerial, cloudBackend]);
 
     const recycledLiveCompanies = useMemo(() => {
         return (Array.isArray(visibleLiveCompanies) ? visibleLiveCompanies : []).filter(co => {
@@ -5367,6 +5370,22 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
                                                         {showAllCloud ? 'Global View' : 'My Cloud Data'}
                                                     </button>
                                                 )}
+                                                <div className="flex items-center gap-1">
+                                                    {[['all', 'All'], ['firebase', 'Firebase'], ['vps', 'VPS']].map(([key, label]) => (
+                                                        <button
+                                                            key={key}
+                                                            type="button"
+                                                            onClick={() => setCloudBackend(key)}
+                                                            className={`px-2 py-1 rounded-full text-[9px] font-black uppercase tracking-widest transition-all border ${
+                                                                cloudBackend === key
+                                                                    ? (key === 'vps' ? 'bg-teal-500/15 text-teal-300 border-teal-500/30' : 'bg-white/10 text-white border-white/20')
+                                                                    : 'bg-transparent text-slate-500 border-white/10 hover:text-slate-300'
+                                                            }`}
+                                                        >
+                                                            {label}
+                                                        </button>
+                                                    ))}
+                                                </div>
                                             </div>
                                             {myEmail && (
                                                 <div className="flex items-center gap-2 mt-1.5">
