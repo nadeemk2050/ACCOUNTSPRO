@@ -17,7 +17,8 @@ import { sqlite as sqliteBridge } from './sqliteBridge';
  * Licensing therefore keeps living in Firebase for VPS companies too.
  */
 
-const MAX_BATCH = 400;
+const MAX_BATCH = 2000;          // records per request (server accepts up to 2000)
+const PUSH_CONCURRENCY = 3;      // uploads in flight at once
 const PULL_PAGE = 500;
 const REQUEST_TIMEOUT_MS = 30000;
 const POLL_INTERVAL_MS = 45000;
@@ -145,19 +146,46 @@ const toWire = (rxdoc) => {
     };
 };
 
-const pushRecords = async (companyId, docs, onProgress, companyName = '') => {
+const patchChunkSynced = async (chunkDocs) => {
+    const now = Date.now();
+    await Promise.all(chunkDocs.map((doc) => doc.incrementalPatch({ lastSync: now }).catch(() => {})));
+};
+
+/**
+ * Upload docs in 2000-record chunks, three at a time. Each chunk is marked as
+ * synced as soon as it lands, so an interrupted upload resumes from where it
+ * stopped instead of starting over.
+ */
+const pushRecords = async (companyId, docs, onProgress, companyName = '', onChunkDone = null) => {
+    const chunks = [];
+    for (let i = 0; i < docs.length; i += MAX_BATCH) chunks.push(docs.slice(i, i + MAX_BATCH));
+
     let uploaded = 0;
-    for (let i = 0; i < docs.length; i += MAX_BATCH) {
-        const chunk = docs.slice(i, i + MAX_BATCH).map(toWire);
-        await request(`/api/accpro/company/${encodeURIComponent(companyId)}/records`, {
-            method: 'POST',
-            // companyName lets the server create the registry row on the first batch
-            // (records are pushed before the company is registered).
-            body: { records: chunk, ...(companyName ? { companyName } : {}) }
-        });
-        uploaded += chunk.length;
-        if (onProgress) onProgress(uploaded, docs.length);
-    }
+    let nextIndex = 0;
+
+    const worker = async () => {
+        for (;;) {
+            const index = nextIndex++;
+            if (index >= chunks.length) return;
+
+            const chunkDocs = chunks[index];
+            await request(`/api/accpro/company/${encodeURIComponent(companyId)}/records`, {
+                method: 'POST',
+                // companyName lets the server create the registry row on the first batch
+                // (records are pushed before the company is registered).
+                body: { records: chunkDocs.map(toWire), ...(companyName ? { companyName } : {}) }
+            });
+
+            if (onChunkDone) {
+                try { await onChunkDone(chunkDocs); } catch { /* resume mark is best-effort */ }
+            }
+            uploaded += chunkDocs.length;
+            if (onProgress) onProgress(Math.min(uploaded, docs.length), docs.length);
+        }
+    };
+
+    const workers = Math.max(1, Math.min(PUSH_CONCURRENCY, chunks.length));
+    await Promise.all(Array.from({ length: workers }, () => worker()));
     return uploaded;
 };
 
@@ -280,66 +308,77 @@ const companyStats = (docs) => {
     };
 };
 
+const liveJobs = new Map(); // companyId -> in-flight upload, so a double click cannot upload twice
+
 export const makeCompanyLive = async (companyId, companyName, onProgress) => {
-    try {
-        const master = await getMasterDB();
-        const existing = await master.companies.findOne({ selector: { id: companyId } }).exec();
-        if (!existing) return { success: false, error: 'Company not found in local registry' };
+    const running = liveJobs.get(companyId);
+    if (running) return running;
 
-        let allDocs = [];
-        const companyDb = await getCompanyDB(companyId);
-        if (companyDb?.offline_records) allDocs = await companyDb.offline_records.find().exec();
+    const job = (async () => {
+        try {
+            const master = await getMasterDB();
+            const existing = await master.companies.findOne({ selector: { id: companyId } }).exec();
+            if (!existing) return { success: false, error: 'Company not found in local registry' };
 
-        const stats = companyStats(allDocs);
-        const name = String(companyName || existing.name || 'Untitled Company').trim();
+            let allDocs = [];
+            const companyDb = await getCompanyDB(companyId);
+            if (companyDb?.offline_records) allDocs = await companyDb.offline_records.find().exec();
 
-        if (onProgress) {
-            onProgress(0, allDocs.length, {
-                ledgers: 0, totalLedgers: stats.ledgers,
-                vouchers: 0, totalVouchers: stats.vouchers
-            });
-        }
+            const stats = companyStats(allDocs);
+            const name = String(companyName || existing.name || 'Untitled Company').trim();
 
-        const uploaded = await pushRecords(companyId, allDocs, (cur, total) => {
             if (onProgress) {
-                onProgress(cur, total, {
-                    ledgers: Math.round((stats.ledgers * cur) / Math.max(1, total)),
-                    totalLedgers: stats.ledgers,
-                    vouchers: Math.round((stats.vouchers * cur) / Math.max(1, total)),
-                    totalVouchers: stats.vouchers
+                onProgress(0, allDocs.length, {
+                    ledgers: 0, totalLedgers: stats.ledgers,
+                    vouchers: 0, totalVouchers: stats.vouchers
                 });
             }
-        }, name);
 
-        await registerCompanyLiveOnVps({
-            companyId,
-            companyName: name,
-            stats,
-            createdBy: existing.createdBy || ''
-        });
-
-        const now = Date.now();
-        await Promise.all(allDocs.map((rxdoc) => rxdoc.incrementalPatch({ lastSync: now }).catch(() => {})));
-
-        const settings = existing.toJSON().settings || {};
-        try {
-            await existing.incrementalPatch({
-                settings: {
-                    ...settings,
-                    isLive: true,
-                    syncBackend: 'vps',
-                    backgroundSyncEnabled: settings.backgroundSyncEnabled ?? true
+            const uploaded = await pushRecords(companyId, allDocs, (cur, total) => {
+                if (onProgress) {
+                    onProgress(cur, total, {
+                        ledgers: Math.round((stats.ledgers * cur) / Math.max(1, total)),
+                        totalLedgers: stats.ledgers,
+                        vouchers: Math.round((stats.vouchers * cur) / Math.max(1, total)),
+                        totalVouchers: stats.vouchers
+                    });
                 }
-            });
-        } catch (patchErr) {
-            console.warn('[VPS] Could not mark company live locally:', patchErr?.message || patchErr);
-        }
-        rememberSyncBackend(companyId, 'vps');
+            }, name, patchChunkSynced);
 
-        return { success: true, uploaded, syncBackend: 'vps' };
-    } catch (err) {
-        console.error('[VPS] makeCompanyLive failed:', err);
-        return { success: false, error: err?.message || String(err) };
+            await registerCompanyLiveOnVps({
+                companyId,
+                companyName: name,
+                stats,
+                createdBy: existing.createdBy || ''
+            });
+
+            const settings = existing.toJSON().settings || {};
+            try {
+                await existing.incrementalPatch({
+                    settings: {
+                        ...settings,
+                        isLive: true,
+                        syncBackend: 'vps',
+                        backgroundSyncEnabled: settings.backgroundSyncEnabled ?? true
+                    }
+                });
+            } catch (patchErr) {
+                console.warn('[VPS] Could not mark company live locally:', patchErr?.message || patchErr);
+            }
+            rememberSyncBackend(companyId, 'vps');
+
+            return { success: true, uploaded, syncBackend: 'vps' };
+        } catch (err) {
+            console.error('[VPS] makeCompanyLive failed:', err);
+            return { success: false, error: err?.message || String(err) };
+        }
+    })();
+
+    liveJobs.set(companyId, job);
+    try {
+        return await job;
+    } finally {
+        liveJobs.delete(companyId);
     }
 };
 
@@ -356,9 +395,7 @@ export const syncCompanyDataDelta = async (companyId, onProgress) => {
 
         if (delta.length === 0) return { success: true, count: 0 };
 
-        const now = Date.now();
-        const count = await pushRecords(companyId, delta, onProgress);
-        await Promise.all(delta.map((rxdoc) => rxdoc.incrementalPatch({ lastSync: now }).catch(() => {})));
+        const count = await pushRecords(companyId, delta, onProgress, '', patchChunkSynced);
         return { success: true, count };
     } catch (err) {
         console.error('[VPS DELTA] Failed:', err);
@@ -372,9 +409,7 @@ export const forceFullResync = async (companyId, onProgress) => {
         if (!companyDb) throw new Error('Could not access company database.');
 
         const allDocs = await companyDb.offline_records.find().exec();
-        const now = Date.now();
-        const count = await pushRecords(companyId, allDocs, onProgress);
-        await Promise.all(allDocs.map((rxdoc) => rxdoc.incrementalPatch({ lastSync: now }).catch(() => {})));
+        const count = await pushRecords(companyId, allDocs, onProgress, '', patchChunkSynced);
         writeLastPull(companyId, 0);
         return { success: true, count };
     } catch (err) {
