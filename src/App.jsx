@@ -992,6 +992,9 @@ const mergeLiveCompanyLists = (localCompanies = [], remoteLiveCompanies = []) =>
             isLive: true,
             stats: company.stats,
             settings: company.settings,
+            // Carry the backend through, otherwise the VPS/Firebase filter sees nothing.
+            syncBackend: company.settings?.syncBackend || 'firebase',
+            createdBy: company.createdBy || '',
             cloudVisible: false,
             localOnly: true
         });
@@ -1010,6 +1013,10 @@ const mergeLiveCompanyLists = (localCompanies = [], remoteLiveCompanies = []) =>
             lastUpdated: liveCompany.lastUpdated,
             ownerEmail: liveCompany.ownerEmail,
             licenseKey: liveCompany.licenseKey,
+            // Kept for the Cloud Registry filter and the source label.
+            syncBackend: liveCompany.syncBackend || existing?.syncBackend || existing?.settings?.syncBackend || 'firebase',
+            createdBy: liveCompany.createdBy || existing?.createdBy || '',
+            recordCount: liveCompany.recordCount ?? existing?.recordCount,
             inRecycleBin: !!liveCompany.inRecycleBin,
             deletedAt: liveCompany.deletedAt || null,
             autoDeleteAt: liveCompany.autoDeleteAt || null,
@@ -4244,7 +4251,8 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
             if (cloudBackend !== 'all' && co.syncBackend !== cloudBackend) return false;
             if (showAllCloud) return true;
             if (!myEmail && !mySerial) return true; // Show all if not logged in
-            return co.ownerEmail === myEmail || co.licenseKey === mySerial || co.createdBy === mySerial;
+            return co.ownerEmail === myEmail || co.licenseKey === mySerial
+                || co.createdBy === mySerial || co.createdBy === myEmail;
         });
     }, [visibleLiveCompanies, showAllCloud, myEmail, mySerial, cloudBackend]);
 
@@ -5499,6 +5507,16 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
                                                                                     {liveCo.ownerEmail}
                                                                                 </span>
                                                                             )}
+                                                                            <span
+                                                                                className={`text-[8px] px-2 py-0.5 rounded-full font-black border tracking-widest uppercase ${
+                                                                                    liveCo.syncBackend === 'vps'
+                                                                                        ? 'bg-teal-500/10 text-teal-400 border-teal-500/30'
+                                                                                        : 'bg-sky-500/10 text-sky-400 border-sky-500/30'
+                                                                                }`}
+                                                                                title={liveCo.syncBackend === 'vps' ? 'Stored on WHATANAGENT VPS' : 'Stored on Firebase'}
+                                                                            >
+                                                                                {liveCo.syncBackend === 'vps' ? 'VPS' : 'Firebase'}
+                                                                            </span>
                                                                         </div>
                                                                         {/* Edit + Delete cloud actions */}
                                                                         <div className="ml-auto flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -5530,7 +5548,7 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
                                                                 ) : (
                                                                     <span className="inline-flex items-center gap-2 bg-orange-500/10 text-orange-400 text-[9px] font-black px-3 py-1.5 rounded-full uppercase border border-orange-500/20 scale-90">
                                                                         <div className="w-1.5 h-1.5 rounded-full bg-orange-500 group-hover:animate-ping"></div>
-                                                                        Available In Cloud
+                                                                        {liveCo.syncBackend === 'vps' ? 'Available In VPS' : 'Available In Cloud'}
                                                                     </span>
                                                                 )}
                                                             </td>
