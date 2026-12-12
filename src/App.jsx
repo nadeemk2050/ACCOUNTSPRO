@@ -4878,7 +4878,7 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
         try {
             const result = await downloadLiveCompany(liveCo.id, liveCo.name, (current, total) => {
                 setDownloadProgress({ current, total });
-            });
+            }, liveCo.syncBackend);
             if (result.success) {
                 // Refresh local companies list
                 const freshList = await listCompanies();
@@ -16703,7 +16703,7 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
         setDownloadingId(liveCo.id);
         setDownloadProgress({ current: 0, total: 0 });
         try {
-            const result = await downloadLiveCompany(liveCo.id, liveCo.name, (cur, tot) => setDownloadProgress({ current: cur, total: tot }));
+            const result = await downloadLiveCompany(liveCo.id, liveCo.name, (cur, tot) => setDownloadProgress({ current: cur, total: tot }), liveCo.syncBackend);
             if (result.success) {
                 const freshList = await listCompanies();
                 setCompanies(freshList);
@@ -42093,6 +42093,8 @@ const TaskBoardModal = ({ isOpen, onClose, onBack, user, dataOwnerId, effectiveN
 
 // --- UPDATED MANAGE USERS MODAL (With Password Change Support) ---
 const ManageUsersModal = ({ isOpen, onClose, onBack, subUsers, user, userData, currentRole, onlineUsers, dataOwnerId, companyProfile, onRefresh }) => {
+    // Owner rows fall back to the licence email when the member has none.
+    const license = window.accproLicense;
     // Form handles 'create' AND 'update'
     const [formData, setFormData] = useState({ name: '', password: '', role: 'sales' });
     const [loading, setLoading] = useState(false);

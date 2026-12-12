@@ -47,6 +47,14 @@ const routeSync = (companyId) => {
 const tagRegistry = (companies, backend) =>
     (companies || []).map((company) => ({ ...company, syncBackend: company.syncBackend || backend }));
 
+/** Keep the in-memory router in step with what the registries say. */
+const rememberRegistryBackends = (companies) => {
+    (companies || []).forEach((company) => {
+        if (!company?.id) return;
+        rememberSyncBackend(company.id, company.syncBackend || 'firebase');
+    });
+};
+
 // ────────────────────────────────────────────── company-scoped operations
 
 export const makeCompanyLive = async (companyId, companyName, onProgress, knownStats = null, backend = 'firebase') => {
@@ -64,8 +72,18 @@ export const syncCompanyDataDelta = async (companyId, onProgress) =>
 export const forceFullResync = async (companyId, onProgress) =>
     (await routeFor(companyId)).forceFullResync(companyId, onProgress);
 
-export const downloadLiveCompany = async (companyId, companyName, onProgress) =>
-    (await routeFor(companyId)).downloadLiveCompany(companyId, companyName, onProgress);
+export const downloadLiveCompany = async (companyId, companyName, onProgress, backendHint) => {
+    // The live-registry row knows where the company lives, even before it exists on this
+    // PC — use that hint instead of the (still empty) local registry.
+    const hint = backendHint ? normalizeSyncBackend(backendHint) : null;
+    if (hint === 'vps' && isVpsConfigured()) {
+        return vpsSync.downloadLiveCompany(companyId, companyName, onProgress);
+    }
+    if (hint === 'firebase') {
+        return firebaseSync.downloadLiveCompany(companyId, companyName, onProgress);
+    }
+    return (await routeFor(companyId)).downloadLiveCompany(companyId, companyName, onProgress);
+};
 
 export const startLiveSync = async (companyId) =>
     (await routeFor(companyId)).startLiveSync(companyId);
@@ -127,6 +145,7 @@ export const fetchLiveCompaniesFromFirestore = async () => {
         if (company?.id) seen.add(company.id);
         merged.push(company);
     }
+    rememberRegistryBackends(merged);
     return merged;
 };
 
@@ -150,6 +169,7 @@ export const subscribeLiveRegistry = (callback) => {
             if (company?.id) seen.add(company.id);
             merged.push(company);
         }
+        rememberRegistryBackends(merged);
         callback(merged);
     };
 

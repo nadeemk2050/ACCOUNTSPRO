@@ -378,19 +378,41 @@ export const forceFullResync = async (companyId, onProgress) => {
 
 export const downloadLiveCompany = async (companyId, companyName, onProgress) => {
     try {
-        // Phase 1: the company must already exist locally (created by the user). Pulling a
-        // brand-new company into an empty registry is a separate flow.
         const master = await getMasterDB();
-        const local = await master.companies.findOne({ selector: { id: companyId } }).exec();
-        if (!local) {
-            return {
-                success: false,
-                error: `"${companyName || companyId}" is not on this PC yet. Create the company first, then sync.`
-            };
+        const existing = await master.companies.findOne({ selector: { id: companyId } }).exec();
+
+        const currentUserEmail = (typeof window !== 'undefined' && window.accproLicense?.email)
+            ? window.accproLicense.email.toLowerCase()
+            : (auth.currentUser?.email || '');
+
+        // Same behaviour as the Firebase download: create the company locally under the
+        // same id, or mark the existing one live, so a second PC can just pick it up.
+        if (!existing) {
+            await master.companies.insert({
+                id: companyId,
+                name: companyName || 'Untitled Company',
+                createdAt: Date.now(),
+                createdBy: currentUserEmail,
+                settings: { isLive: true, syncBackend: 'vps', backgroundSyncEnabled: true }
+            });
+        } else {
+            const settings = existing.settings || {};
+            await existing.patch({
+                name: companyName || existing.name,
+                createdBy: existing.createdBy || currentUserEmail,
+                settings: {
+                    ...settings,
+                    isLive: true,
+                    syncBackend: 'vps',
+                    backgroundSyncEnabled: settings.backgroundSyncEnabled ?? true
+                }
+            });
         }
+
+        rememberSyncBackend(companyId, 'vps');
         writeLastPull(companyId, 0);
         const pulled = await pullRecords(companyId, 0, onProgress);
-        return { success: true, downloaded: pulled };
+        return { success: true, downloaded: pulled, syncBackend: 'vps' };
     } catch (err) {
         console.error('[VPS DOWNLOAD] Failed:', err);
         return { success: false, error: err?.message || String(err) };
