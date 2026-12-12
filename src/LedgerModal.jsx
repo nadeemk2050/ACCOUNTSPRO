@@ -127,6 +127,20 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
 
     // Helpers
     const safeNum = (val) => isNaN(Number(val)) ? 0 : Number(val);
+    const deriveInvoiceTaxAmount = (invoice = {}) => {
+        const stored = safeNum(invoice.taxAmount);
+        if (stored > 0) return stored;
+
+        const itemBase = (invoice.items || []).reduce((sum, item) => {
+            const quantity = safeNum(item.quantity);
+            const rate = safeNum(item.originalRate ?? item.rate);
+            return sum + (safeNum(item.total) || (quantity * rate));
+        }, 0);
+        const percent = safeNum(invoice.taxPercent ?? invoice.taxRate);
+        return itemBase > 0 && percent > 0
+            ? Math.round(itemBase * percent / 100 * 1000) / 1000
+            : 0;
+    };
     const formatCurrency = (amount) => Number(amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const formatThree = (value) => Number(value || 0).toLocaleString(undefined, {
         minimumFractionDigits: 3,
@@ -336,12 +350,23 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             const processDocs = (snap, docType) => {
                 snap.forEach(doc => {
                     const d = doc.data();
+                    const derivedTaxAmount = deriveInvoiceTaxAmount(d);
+                    if (derivedTaxAmount > 0) d.taxAmount = derivedTaxAmount;
                     if (activeFilter.type === 'user' && d.createdBy !== activeFilter.id) return;
 
                     let row = null;
                     const isForeign = d.currencyId && d.currencyId !== 'BASE';
                     const foreignVal = safeNum(d.foreignTotal || d.foreignAmount || 0);
-                    const baseVal = safeNum(d.grandTotal || d.totalAmount || d.amount || 0);
+                    let baseVal = safeNum(d.grandTotal || d.totalAmount || d.amount || 0);
+                    if (derivedTaxAmount > 0) {
+                        const itemBase = (d.items || []).reduce((sum, item) => {
+                            const quantity = safeNum(item.quantity);
+                            const rate = safeNum(item.originalRate ?? item.rate);
+                            return sum + (safeNum(item.total) || (quantity * rate));
+                        }, 0);
+                        const taxAlreadyIncluded = itemBase > 0 && baseVal >= (itemBase + derivedTaxAmount - 0.001);
+                        if (!taxAlreadyIncluded) baseVal = Math.round((baseVal + derivedTaxAmount) * 1000) / 1000;
+                    }
 
                     if (docType === 'inv') {
                         const addlExpTotal = d.type === 'purchase' ? safeNum(d.addlExpTotal || 0) : 0;

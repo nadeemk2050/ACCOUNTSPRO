@@ -213,6 +213,20 @@ const round6 = (val) => {
     return Math.round(n * 1000000) / 1000000;
 };
 
+const deriveInvoiceTaxAmount = (invoice = {}) => {
+    const stored = Number(invoice.taxAmount) || 0;
+    if (stored > 0) return round3(stored);
+
+    const itemBase = (invoice.items || []).reduce((sum, item) => {
+        const quantity = Number(item.quantity) || 0;
+        const originalRate = Number(item.originalRate ?? item.rate) || 0;
+        const lineTotal = Number(item.total) || (quantity * originalRate);
+        return sum + lineTotal;
+    }, 0);
+    const percent = Number(invoice.taxPercent ?? invoice.taxRate) || 0;
+    return itemBase > 0 && percent > 0 ? round3(itemBase * percent / 100) : 0;
+};
+
 const createAutoCalcBomMaterial = () => ({ productId: '', percent: '' });
 const createAutoCalcBomExpense = () => ({ expenseId: '', ratePerTon: '' });
 
@@ -19047,10 +19061,25 @@ const InvoiceModal = (props) => {
                 });
                 setItems(loadedItems.length > 0 ? loadedItems : [{ _rowKey: Date.now(), productId: '', quantity: '', rate: '', pieces: '', total: '', lotId: '' }]);
                 setInvExpenses(initialData.expenses || []);
-                if (initialData.taxId) {
-                    setSelectedTaxId(initialData.taxId);
+                if (initialData.taxId || Number(initialData.taxPercent) > 0 || deriveInvoiceTaxAmount(initialData) > 0) {
+                    const matchedTax = initialData.taxId
+                        ? taxRates.find(t => t.id === initialData.taxId)
+                        : taxRates.find(t => t.name === initialData.taxName);
+                    const savedPercent = Number(initialData.taxPercent);
+                    const masterPercent = matchedTax
+                        ? Number(matchedTax.percentage ?? matchedTax.percent ?? matchedTax.rate ?? 0)
+                        : 0;
+                    const itemBase = (initialData.items || []).reduce((sum, item) => {
+                        const quantity = Number(item.quantity) || 0;
+                        const rate = Number(item.originalRate ?? item.rate) || 0;
+                        return sum + (Number(item.total) || (quantity * rate));
+                    }, 0);
+                    const derivedPercent = itemBase > 0 && Number(initialData.taxAmount) > 0
+                        ? Number(initialData.taxAmount) / itemBase * 100
+                        : 0;
+                    setSelectedTaxId(initialData.taxId || matchedTax?.id || '');
                     setEnableTax(true);
-                    setTaxPercent(Number(initialData.taxPercent) || ''); // Load saved percent
+                    setTaxPercent(savedPercent > 0 ? savedPercent : (masterPercent > 0 ? masterPercent : (derivedPercent > 0 ? Number(derivedPercent.toFixed(4)) : '')));
                     setTaxAmountEdit(null);
                 } else {
                     // Prevent stale tax state from previous voucher edits.
@@ -19643,6 +19672,11 @@ const InvoiceModal = (props) => {
         ...formData,
         type: voucherType,
         invoiceNo: formData.refNo || 'DRAFT',
+        // taxPercent/taxName are their own state (not part of formData/totals); the PDF prints them.
+        taxPercent: Number(taxPercent) || 0,
+        taxName: enableTax
+            ? (taxRates.find(t => t.id === selectedTaxId)?.name || initialData?.taxName || '')
+            : '',
         partyName: parties.find(p => p.id === formData.partyId)?.name || 'Unknown',
         partyAddress: parties.find(p => p.id === formData.partyId)?.address || '',
         partyTrn: parties.find(p => p.id === formData.partyId)?.trn || '',
@@ -22503,39 +22537,7 @@ const InvoiceModal = (props) => {
                                 <div className="shrink-0 border-t border-slate-200 bg-white px-4 md:px-6 py-3 space-y-2">
                                     <button
                                         onClick={async () => {
-                                            const rawData = {
-                                                ...formData,
-                                                type: voucherType,
-                                                invoiceNo: formData.refNo || 'DRAFT',
-                                                partyName: parties.find(p => p.id === formData.partyId)?.name || 'Unknown',
-                                                partyAddress: parties.find(p => p.id === formData.partyId)?.address || '',
-                                                partyTrn: parties.find(p => p.id === formData.partyId)?.trn || '',
-                                                items: items.map(i => ({
-                                                    ...i,
-                                                    productName: products.find(p => p.id === i.productId)?.name || 'Unknown'
-                                                })),
-                                                ...totals,
-                                                expensesList: addlExpenses.filter(e => e.expenseId && Number(e.amount) > 0).map(e => ({ name: expenses.find(x => x.id === e.expenseId)?.name || 'Expense', amount: Number(e.amount) })),
-                                                expenseMode: salesExpenseMode,
-                                                seller: {
-                                                    name: companyProfile?.name || displayCompanyName || '',
-                                                    address: companyProfile?.address || '',
-                                                    trn: companyProfile?.trn || '',
-                                                    email: companyProfile?.email || '',
-                                                    phone: companyProfile?.phone || ''
-                                                },
-                                                printOptions: {
-                                                    headerImage: printOptions.attachHeader ? companyImages.find(img => img.id === printOptions.headerId)?.url : null,
-                                                    stampImage: printOptions.attachStamp ? companyImages.find(img => img.id === printOptions.stampId)?.url : null,
-                                                    signatureImage: printOptions.attachSignature ? companyImages.find(img => img.id === printOptions.signatureId)?.url : null,
-                                                    selectedHeading: printOptions.selectedHeading,
-                                                    stampScale: printOptions.stampScale,
-                                                    documentType: printOptions.documentType,
-                                                    showExpenses: printOptions.showExpenses,
-                                                    documentDetails: documentDetailsPayload()
-                                                },
-                                                hbzOptions // ✅ PASS HBZ OPTIONS
-                                            };
+                                            const rawData = buildDocumentData();
                                             if (printOptions.generateMode === 'all') {
                                                 if (!(await confirmAction("All letters instruction are given?"))) return;
                                                 const configs = (companyProfile?.rules?.docConfigs || [
@@ -22578,39 +22580,7 @@ const InvoiceModal = (props) => {
                                     </button>
                                     <button
                                         onClick={async () => {
-                                            const rawData = {
-                                                ...formData,
-                                                type: voucherType,
-                                                invoiceNo: formData.refNo || 'DRAFT',
-                                                partyName: parties.find(p => p.id === formData.partyId)?.name || 'Unknown',
-                                                partyAddress: parties.find(p => p.id === formData.partyId)?.address || '',
-                                                partyTrn: parties.find(p => p.id === formData.partyId)?.trn || '',
-                                                items: items.map(i => ({
-                                                    ...i,
-                                                    productName: products.find(p => p.id === i.productId)?.name || 'Unknown'
-                                                })),
-                                                ...totals,
-                                                expensesList: addlExpenses.filter(e => e.expenseId && Number(e.amount) > 0).map(e => ({ name: expenses.find(x => x.id === e.expenseId)?.name || 'Expense', amount: Number(e.amount) })),
-                                                expenseMode: salesExpenseMode,
-                                                seller: {
-                                                    name: companyProfile?.name || displayCompanyName || '',
-                                                    address: companyProfile?.address || '',
-                                                    trn: companyProfile?.trn || '',
-                                                    email: companyProfile?.email || '',
-                                                    phone: companyProfile?.phone || ''
-                                                },
-                                                printOptions: {
-                                                    headerImage: printOptions.attachHeader ? companyImages.find(img => img.id === printOptions.headerId)?.url : null,
-                                                    stampImage: printOptions.attachStamp ? companyImages.find(img => img.id === printOptions.stampId)?.url : null,
-                                                    signatureImage: printOptions.attachSignature ? companyImages.find(img => img.id === printOptions.signatureId)?.url : null,
-                                                    selectedHeading: printOptions.selectedHeading,
-                                                    stampScale: printOptions.stampScale,
-                                                    documentType: printOptions.documentType,
-                                                    showExpenses: printOptions.showExpenses,
-                                                    documentDetails: documentDetailsPayload()
-                                                },
-                                                hbzOptions // ✅ PASS HBZ OPTIONS
-                                            };
+                                            const rawData = buildDocumentData();
                                             if (printOptions.generateMode === 'all') {
                                                 if (!(await confirmAction("All letters instruction are given?"))) return;
                                                 const configs = (companyProfile?.rules?.docConfigs || [
@@ -26795,7 +26765,8 @@ const ExpensePnlReportModal = ({
             const voucherTotal = Number(inv.totalAmount || inv.foreignTotal || 0);
             if (party) details.push({ label: 'Party', value: party });
             if (voucherTotal) details.push({ label: 'Voucher Total', value: `${currencySymbol} ${formatCurrency(voucherTotal)}` });
-            if (Number(inv.taxAmount) > 0) details.push({ label: inv.taxName || 'VAT', value: `${currencySymbol} ${formatCurrency(inv.taxAmount)}` });
+            const invTaxAmount = deriveInvoiceTaxAmount(inv);
+            if (invTaxAmount > 0) details.push({ label: inv.taxName || 'VAT', value: `${currencySymbol} ${formatCurrency(invTaxAmount)}` });
             (inv.items || []).forEach(it => {
                 const amt = Number(it.total) || (Number(it.quantity) || 0) * (Number(it.rate) || 0);
                 if (amt) details.push({ label: `Item ${it.productName || it.productId || ''}`.trim(), value: `${currencySymbol} ${formatCurrency(amt)}` });
@@ -27837,7 +27808,8 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                 });
 
                 // 4. Tax & Expenses (Capitalized or Itemized)
-                if (safeNum(d.taxAmount) > 0) detailedItems.push({ label: `Tax: ${d.taxName || 'VAT'}`, value: formatCurrency(d.taxAmount) });
+                const invoiceTaxAmount = deriveInvoiceTaxAmount(d);
+                if (invoiceTaxAmount > 0) detailedItems.push({ label: `Tax: ${d.taxName || 'VAT'}`, value: formatCurrency(invoiceTaxAmount) });
                 (d.expenses || []).forEach(ex => {
                     detailedItems.push({ label: findName(ex.expenseId), value: formatCurrency(ex.amount) });
                 });

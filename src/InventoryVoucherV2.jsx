@@ -969,7 +969,30 @@ const InventoryVoucherV2 = ({
                 if (initialData.paymentTerms === today) { setPaymentTerms('today'); setPaymentTermsDate(''); }
                 else { setPaymentTerms('date'); setPaymentTermsDate(initialData.paymentTerms); }
             } else { setPaymentTerms('today'); setPaymentTermsDate(''); }
-            if (initialData.taxId) { setSelectedTaxId(initialData.taxId); setEnableTax(true); setTaxPercent(Number(initialData.taxPercent) || ''); }
+            if (initialData.taxId || Number(initialData.taxPercent) > 0 || Number(initialData.taxAmount) > 0) {
+                const matchedTax = initialData.taxId
+                    ? taxRates.find(t => t.id === initialData.taxId)
+                    : taxRates.find(t => t.name === initialData.taxName);
+                const savedPercent = Number(initialData.taxPercent);
+                const masterPercent = matchedTax
+                    ? Number(matchedTax.percentage ?? matchedTax.percent ?? matchedTax.rate ?? 0)
+                    : 0;
+                const itemBase = (initialData.items || []).reduce((sum, item) => {
+                    const quantity = Number(item.quantity) || 0;
+                    const rate = Number(item.originalRate ?? item.rate) || 0;
+                    return sum + (Number(item.total) || (quantity * rate));
+                }, 0);
+                const derivedPercent = itemBase > 0 && Number(initialData.taxAmount) > 0
+                    ? Number(initialData.taxAmount) / itemBase * 100
+                    : 0;
+                setSelectedTaxId(initialData.taxId || matchedTax?.id || '');
+                setEnableTax(true);
+                setTaxPercent(savedPercent > 0 ? savedPercent : (masterPercent > 0 ? masterPercent : (derivedPercent > 0 ? Number(derivedPercent.toFixed(4)) : '')));
+            } else {
+                setEnableTax(false);
+                setSelectedTaxId('');
+                setTaxPercent('');
+            }
             if (initialData.addlExpenses) { setAddlExpenses(initialData.addlExpenses); setAddlExpCreditId(initialData.addlExpCreditId || ''); }
             
             // Jumbo Load
@@ -1396,9 +1419,9 @@ const InventoryVoucherV2 = ({
                                         <div className="grid grid-cols-3 gap-6 animate-in slide-in-from-top-4 duration-300 p-4 bg-blue-50/30 rounded-xl border border-blue-100">
                                             <div className="col-span-2">
                                                 <FieldLabel>Tax Category / Ledger</FieldLabel>
-                                                <select className="w-full border border-slate-300 rounded-lg px-3 h-[38px] text-xs font-bold bg-white focus:border-blue-400 outline-none shadow-sm capitalize" value={selectedTaxId} onChange={e => { const t = taxRates.find(r => r.id === e.target.value); setSelectedTaxId(e.target.value); if (t) setTaxPercent(t.percent); }}>
+                                                <select className="w-full border border-slate-300 rounded-lg px-3 h-[38px] text-xs font-bold bg-white focus:border-blue-400 outline-none shadow-sm capitalize" value={selectedTaxId} onChange={e => { const t = taxRates.find(r => r.id === e.target.value); setSelectedTaxId(e.target.value); if (t) setTaxPercent(Number(t.percentage ?? t.percent ?? t.rate) || ''); }}>
                                                     <option value="">Select Class...</option>
-                                                    {taxRates.map(t => <option key={t.id} value={t.id}>{t.name} ({t.percent}%)</option>)}
+                                                    {taxRates.map(t => <option key={t.id} value={t.id}>{t.name} ({Number(t.percentage ?? t.percent ?? t.rate) || 0}%)</option>)}
                                                 </select>
                                             </div>
                                             <div className="col-span-1">

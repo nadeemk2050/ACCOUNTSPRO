@@ -136,6 +136,34 @@ const loadImage = (url) => {
     return promise;
 };
 
+/**
+ * VAT percentage printed on the invoice.
+ *
+ * Some payload builders (the legacy download buttons, and vouchers saved before
+ * taxPercent was carried into the document payload) only supply taxAmount plus a
+ * taxable base. Fall back to deriving the rate from those numbers instead of
+ * printing "VAT @ undefined%".
+ */
+const resolveTaxPercent = (data = {}) => {
+    const stored = Number(data.taxPercent);
+    if (Number.isFinite(stored) && stored > 0) return stored;
+
+    const amount = Number(data.taxAmount) || 0;
+    const base = [data.taxBase, data.itemsTotalGross, data.itemsTotal]
+        .map(Number)
+        .find((n) => Number.isFinite(n) && n > 0) || 0;
+    if (amount > 0 && base > 0) {
+        return Math.round((amount / base) * 1000000) / 10000;
+    }
+    return 0;
+};
+
+/** 5.0000 -> "5", 7.5000 -> "7.5" — keeps derived rates readable. */
+const formatTaxPercent = (value) => String(Math.round((Number(value) || 0) * 10000) / 10000);
+
+/** Tax heading printed on the invoice (e.g. "GST", "VAT"); falls back for older payloads. */
+const resolveTaxName = (data = {}) => String(data.taxName || '').trim() || 'VAT';
+
 export const generateInvoicePDF = async (data, action = 'download', existingDoc = null) => {
     const { jsPDF, autoTable } = await loadPdfLibs();
     const doc = existingDoc || new jsPDF();
@@ -321,7 +349,9 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
         ]);
 
         if (data.taxAmount > 0) {
-            body.push(["", `VAT @ ${data.taxPercent}%`, "", `${data.taxPercent}%`, "", Number(data.taxAmount).toLocaleString('en-US', { minimumFractionDigits: 2 })]);
+            const taxPercentLabel = formatTaxPercent(resolveTaxPercent(data));
+            const taxNameLabel = resolveTaxName(data);
+            body.push(["", `${taxNameLabel} @ ${taxPercentLabel}%`, "", `${taxPercentLabel}%`, "", Number(data.taxAmount).toLocaleString('en-US', { minimumFractionDigits: 2 })]);
             body.push(["", "", "", "", "", ""]);
         }
 
@@ -416,12 +446,12 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
             const taxTableX = pageWidth - margin - taxTableW;
             doc.setLineWidth(0.1);
             doc.line(taxTableX, taxTableY, pageWidth - margin, taxTableY);
-            doc.text("VAT %", taxTableX + 5, taxTableY + 4);
+            doc.text(`${resolveTaxName(data)} %`, taxTableX + 5, taxTableY + 4);
             doc.text("Assessable Value", taxTableX + 35, taxTableY + 4);
             doc.text("Tax Amount", taxTableX + 75, taxTableY + 4);
             doc.line(taxTableX, taxTableY + 6, pageWidth - margin, taxTableY + 6);
             doc.setFont("helvetica", "normal");
-            doc.text(`${data.taxPercent}%`, taxTableX + 5, taxTableY + 10);
+            doc.text(`${formatTaxPercent(resolveTaxPercent(data))}%`, taxTableX + 5, taxTableY + 10);
             doc.text(Number(data.itemsTotal).toFixed(2), taxTableX + 55, taxTableY + 10, { align: 'right' });
             doc.text(Number(data.taxAmount).toFixed(2), pageWidth - margin - 2, taxTableY + 10, { align: 'right' });
             doc.line(taxTableX, taxTableY + 12, pageWidth - margin, taxTableY + 12);
