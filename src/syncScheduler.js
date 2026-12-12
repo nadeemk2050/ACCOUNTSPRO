@@ -1,7 +1,7 @@
 import {
   syncCompanyDataDelta,
   registerCompanyAsLiveInFirestore,
-} from './liveSync.js';
+} from './sync/index.js';
 import { getCompanyStats } from './localDB.js';
 import { safeSetItem, safeRemoveItem } from './safeStorage.js';
 

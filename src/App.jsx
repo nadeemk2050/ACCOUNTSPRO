@@ -145,7 +145,7 @@ const BagWiseInventoryModal = lazy(() => import('./BagWiseInventoryModal.jsx'));
 import { VoucherV2Menu } from './VoucherV2Menu.jsx';
 import InvoiceSettingsModal from "./InvoiceSettingsModal.jsx";
 import ImageStorageModal from "./ImageStorageModal.jsx";
-import { setCurrentCompany, getActiveCompanyId, createCompany, listCompanies, getCompanyStats, getCompanyLogCount, saveCachedCompanyStats, recordCompanyAccess, updateCompanyRegistryName, updateDeviceName, getDeviceNames, removeCompanyData, setCompanyLiveStatus, getMasterDB, restoreCompanyData, exportCompanyFullBackup } from './localDB';import { startLiveSync, stopLiveSync, makeCompanyLive, subscribeLiveRegistry, downloadLiveCompany, registerCompanyAsLiveInFirestore, updateLiveCompanyStats, fetchLiveCompaniesFromFirestore, removeCompanyFromFirebase, syncCompanyDataDelta, forceFullResync, exportCloudCompanyFullBackup, moveCompanyToCloudRecycleBin, restoreCompanyFromCloudRecycleBin, purgeExpiredRecycleBinCompanies, abortCompanySync } from './liveSync.js';
+import { setCurrentCompany, getActiveCompanyId, createCompany, listCompanies, getCompanyStats, getCompanyLogCount, saveCachedCompanyStats, recordCompanyAccess, updateCompanyRegistryName, updateDeviceName, getDeviceNames, removeCompanyData, setCompanyLiveStatus, getMasterDB, restoreCompanyData, exportCompanyFullBackup } from './localDB';import { startLiveSync, stopLiveSync, makeCompanyLive, subscribeLiveRegistry, downloadLiveCompany, registerCompanyAsLiveInFirestore, updateLiveCompanyStats, fetchLiveCompaniesFromFirestore, removeCompanyFromFirebase, syncCompanyDataDelta, forceFullResync, exportCloudCompanyFullBackup, moveCompanyToCloudRecycleBin, restoreCompanyFromCloudRecycleBin, purgeExpiredRecycleBinCompanies, abortCompanySync, isVpsConfigured } from './sync/index.js';
 import { isBackgroundSyncEnabled, startCompanySyncScheduler, stopAllCompanySyncSchedulers, stopCompanySyncScheduler, triggerCompanySyncNow } from './syncScheduler.js';
 import DocumentGeneratorV2 from './DocumentGeneratorV2.jsx';
 import ApiKeyModal from './ApiKeyModal';
@@ -4402,19 +4402,24 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
         // If not local, user must click the download button
     };
 
-    const handleMakeLive = async (coId, coName, e) => {
+    const handleMakeLive = async (coId, coName, e, backend = 'firebase') => {
         e.stopPropagation();
+        const cloudLabel = backend === 'vps' ? 'WHATANAGENT VPS' : 'Firebase';
+        if (backend === 'vps' && !isVpsConfigured()) {
+            alert('ACCPRO VPS is not configured yet.\n\nSet the server URL first, then reload:\nlocalStorage.setItem("accpro_vps_base", "https://whatanagent.duckdns.org")');
+            return;
+        }
         // Get the best available stats for this company (use in-memory if active)
         const liveStats = (currentCompanyId && coId === currentCompanyId && currentStats) ? currentStats : null;
         const statsText = liveStats ? `\n\nData to upload: ${liveStats.vouchers} Vouchers, ${liveStats.ledgers} Ledgers` : '';
-        if (!(await confirmAction(`Upload ALL data for "${coName}" to Firebase?${statsText}\n\nThis will push all records to the cloud so they can be accessed from any device.`))) return;
+        if (!(await confirmAction(`Upload ALL data for "${coName}" to ${cloudLabel}?${statsText}\n\nThis will push all records to ${cloudLabel} so they can be accessed from any device.`))) return;
         setMakingLiveId(coId);
         const startTime = Date.now();
         setMakeLiveProgress({ current: 0, total: 0, ledgers: 0, totalLedgers: liveStats?.ledgers || 0, vouchers: 0, totalVouchers: liveStats?.vouchers || 0 });
         try {
             const result = await makeCompanyLive(coId, coName, (cur, tot, detail) => {
                 setMakeLiveProgress({ current: cur, total: tot, ...detail });
-            }, liveStats);
+            }, liveStats, backend);
 
             // Save sync history entry
             const historyEntry = {
@@ -4443,7 +4448,7 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
                     return stats ? { ...co, stats } : co;
                 }));
                 setCompanies(withStats);
-                alert(`✅ "${coName}" is now LIVE on Firebase!\n${result.uploaded} records uploaded to the cloud.`);
+                alert(`✅ "${coName}" is now LIVE on ${cloudLabel}!\n${result.uploaded} records uploaded.`);
             } else {
                 alert(`âŒ Failed to make live: ${result.error}`);
             }
@@ -4500,9 +4505,11 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
 
     const handleForceFullResync = async (coId, coName, e) => {
         e.stopPropagation();
-        const localStats = companies.find(c => c.id === coId)?.stats;
+        const localCo = companies.find(c => c.id === coId);
+        const localStats = localCo?.stats;
+        const cloudLabel = localCo?.settings?.syncBackend === 'vps' ? 'WHATANAGENT VPS' : 'Firebase';
         const statsText = localStats ? `\n\nThis will push all ${localStats.vouchers || 0} vouchers and ${localStats.ledgers || 0} ledgers.` : '';
-        if (!(await confirmAction(`🔄 FORCE FULL RE-SYNC\n\nPush ALL local records for "${coName}" to Firebase, ignoring previous sync status?\n\nUse this if QuickAccPro is missing vouchers that exist in the main app.${statsText}`))) return;
+        if (!(await confirmAction(`🔄 FORCE FULL RE-SYNC\n\nPush ALL local records for "${coName}" to ${cloudLabel}, ignoring previous sync status?\n\nUse this if QuickAccPro is missing vouchers that exist in the main app.${statsText}`))) return;
         
         setForceResyncId(coId);
         setForceResyncProgress({ current: 0, total: 0 });
@@ -4511,7 +4518,7 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
                 setForceResyncProgress({ current: done, total });
             });
             if (result.success) {
-                alert(`✅ Re-Sync Complete!\n\n${result.count} records pushed to Firebase.\nQuickAccPro should now show all vouchers.`);
+                alert(`✅ Re-Sync Complete!\n\n${result.count} records pushed to ${cloudLabel}.\nQuickAccPro should now show all vouchers.`);
             } else {
                 alert(`âŒ Re-Sync failed: ${result.error}`);
             }
@@ -5251,7 +5258,7 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
                                                                     </span>
                                                                     {co.settings?.isLive && (
                                                                         <span className="bg-emerald-500/10 text-emerald-400 text-[9px] md:text-[10px] px-1.5 py-0.5 rounded-full font-black flex items-center gap-1 border border-emerald-500/20 animate-pulse">
-                                                                            <UploadCloud size={8} className="md:w-3 md:h-3" /> LIVE
+                                                                            <UploadCloud size={8} className="md:w-3 md:h-3" /> LIVE · {co.settings?.syncBackend === 'vps' ? 'VPS' : 'FIREBASE'}
                                                                         </span>
                                                                     )}
                                                                 </div>
@@ -5283,12 +5290,23 @@ const CompanySelectionOverlay = ({ onSelect, onClose, user, systemInfo, currentC
                                                                         <span className="text-[9px] md:text-[10px] font-black uppercase whitespace-nowrap hidden md:inline">Make Live</span>
                                                                     </button>
                                                                 )}
+                                                                {!co.settings?.isLive && (isVpsConfigured() || import.meta.env?.DEV) && (
+                                                                    <button
+                                                                        onClick={(e) => handleMakeLive(co.id, co.name, e, 'vps')}
+                                                                        disabled={makingLiveId === co.id}
+                                                                        className="opacity-100 md:opacity-0 group-hover:opacity-100 p-1.5 md:p-2 bg-teal-500/10 hover:bg-teal-600 text-teal-400 hover:text-white rounded-lg md:rounded-xl transition-all flex items-center gap-1.5 md:gap-2 px-2 md:px-3 border border-teal-500/20"
+                                                                        title="Upload to WHATANAGENT VPS"
+                                                                    >
+                                                                        {makingLiveId === co.id ? <Loader2 size={12} className="animate-spin md:w-4 md:h-4" /> : <Database size={12} className="md:w-4 md:h-4" />}
+                                                                        <span className="text-[9px] md:text-[10px] font-black uppercase whitespace-nowrap hidden md:inline">VPS</span>
+                                                                    </button>
+                                                                )}
                                                                 {co.settings?.isLive && (
                                                                     <button
                                                                         onClick={(e) => handleForceFullResync(co.id, co.name, e)}
                                                                         disabled={forceResyncId === co.id}
                                                                         className="opacity-100 md:opacity-0 group-hover:opacity-100 p-1.5 md:p-2 bg-orange-500/10 hover:bg-orange-600 text-orange-400 hover:text-white rounded-lg md:rounded-xl transition-all flex items-center gap-1.5 md:gap-2 px-2 md:px-3 border border-orange-500/20"
-                                                                        title="Force Full Re-Sync to Firebase (fixes missing vouchers in QuickAccPro)"
+                                                                        title={co.settings?.syncBackend === 'vps' ? 'Force Full Re-Sync to WHATANAGENT VPS' : 'Force Full Re-Sync to Firebase (fixes missing vouchers in QuickAccPro)'}
                                                                     >
                                                                         {forceResyncId === co.id
                                                                             ? <><Loader2 size={12} className="animate-spin md:w-4 md:h-4" /><span className="text-[9px] md:text-[10px] font-black uppercase whitespace-nowrap hidden md:inline">{forceResyncProgress.total > 0 ? `${forceResyncProgress.current}/${forceResyncProgress.total}` : 'Syncing...'}</span></>
@@ -16595,17 +16613,22 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
 
     const isCompanyLocal = (id) => companies.some(c => c.id === id);
 
-    const handleMakeLive = async (co, e) => {
+    const handleMakeLive = async (co, e, backend = 'firebase') => {
         e.stopPropagation();
+        const cloudLabel = backend === 'vps' ? 'WHATANAGENT VPS' : 'Firebase';
+        if (backend === 'vps' && !isVpsConfigured()) {
+            alert('ACCPRO VPS is not configured yet.\n\nSet the server URL first, then reload:\nlocalStorage.setItem("accpro_vps_base", "https://whatanagent.duckdns.org")');
+            return;
+        }
         // Use in-memory stats for the active company (accurate), fallback to co.stats
         const liveStats = (dataOwnerId && co.id === dataOwnerId && currentStats) ? currentStats : co.stats;
         const statsText = (liveStats && (liveStats.vouchers > 0 || liveStats.ledgers > 0))
             ? `\n\nData to upload: ${liveStats.vouchers} Vouchers, ${liveStats.ledgers} Ledgers`
             : '';
-        if (!(await confirmAction(`Make "${co.name}" LIVE on Firebase?${statsText}\n\nThis will upload ALL its data to the cloud so it can be accessed from any device.`))) return;
+        if (!(await confirmAction(`Make "${co.name}" LIVE on ${cloudLabel}?${statsText}\n\nThis will upload ALL its data to ${cloudLabel} so it can be accessed from any device.`))) return;
         setMakingLiveId(co.id);
         try {
-            const result = await makeCompanyLive(co.id, co.name, null, liveStats);
+            const result = await makeCompanyLive(co.id, co.name, null, liveStats, backend);
             if (result.success) {
                 startLiveSync(co.id);
                 triggerCompanySyncNow(co.id, 'make-live-complete');
@@ -16617,7 +16640,7 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
                     return stats ? { ...c, stats } : c;
                 }));
                 setCompanies(withStats);
-                alert(`✅ "${co.name}" is now LIVE on Firebase!\n${result.uploaded} records uploaded.`);
+                alert(`✅ "${co.name}" is now LIVE on ${cloudLabel}!\n${result.uploaded} records uploaded.`);
             } else {
                 alert(`âŒ Failed: ${result.error}`);
             }
@@ -16965,7 +16988,7 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
                                                 {co.settings?.isLive && (
                                                     <span className="inline-flex items-center gap-1 bg-green-100 text-green-700 text-[8px] font-black px-1.5 py-0.5 rounded-full uppercase border border-green-300">
                                                         <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span>
-                                                        LIVE
+                                                        LIVE · {co.settings?.syncBackend === 'vps' ? 'VPS' : 'FIREBASE'}
                                                     </span>
                                                 )}
                                             </div>
@@ -16975,11 +16998,21 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
                                         <div className="flex items-center gap-2">
                                             {!co.settings?.isLive && (
                                                 <button
-                                                    onClick={(e) => handleMakeLive(co, e)}
+                                                    onClick={(e) => handleMakeLive(co, e, 'firebase')}
                                                     disabled={makingLiveId === co.id}
                                                     className="text-[9px] font-bold border border-orange-400 text-orange-500 hover:bg-orange-500 hover:text-white px-2 py-1 rounded-full uppercase transition-colors disabled:opacity-50"
                                                 >
                                                     {makingLiveId === co.id ? 'â³...' : 'â˜ Make Live'}
+                                                </button>
+                                            )}
+                                            {!co.settings?.isLive && (isVpsConfigured() || import.meta.env?.DEV) && (
+                                                <button
+                                                    onClick={(e) => handleMakeLive(co, e, 'vps')}
+                                                    disabled={makingLiveId === co.id}
+                                                    className="text-[9px] font-bold border border-teal-500 text-teal-600 hover:bg-teal-600 hover:text-white px-2 py-1 rounded-full uppercase transition-colors disabled:opacity-50"
+                                                    title="Upload to WHATANAGENT VPS"
+                                                >
+                                                    {makingLiveId === co.id ? '...' : 'VPS'}
                                                 </button>
                                             )}
                                             <button 
@@ -17068,6 +17101,14 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
                                                 <div className="flex items-center gap-2">
                                                     <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse shrink-0"></span>
                                                     <span className="font-bold text-slate-900">{liveCo.name}</span>
+                                                    {liveCo.syncBackend === 'vps' && (
+                                                        <span
+                                                            className="bg-teal-100 text-teal-700 text-[8px] font-black px-1.5 py-0.5 rounded-full uppercase border border-teal-300"
+                                                            title="Stored on WHATANAGENT VPS"
+                                                        >
+                                                            VPS
+                                                        </span>
+                                                    )}
                                                 </div>
                                                 <span className="text-[9px] text-slate-400 font-mono ml-4 mt-0.5">
                                                     {isLocal

@@ -1,0 +1,432 @@
+import { auth } from './realFirebase.js';
+import { onAuthStateChanged, signInAnonymously } from 'firebase/auth';
+import { getMasterDB, getCompanyDB } from './localDB.js';
+import { getVpsBaseUrl, rememberSyncBackend } from './syncBackend.js';
+import { sqlite as sqliteBridge } from './sqliteBridge';
+
+/**
+ * ACCPRO → WHATANAGENT VPS ("ACCPRO DATA CENTRE") transport.
+ *
+ * Mirrors the public surface of liveSync.js (makeCompanyLive, syncCompanyDataDelta,
+ * downloadLiveCompany, startLiveSync, …) against the HTTP API described in
+ * docs/accpro-vps-sync-contract.md. Local RxDB stays the source of truth; this module
+ * only moves records between the company DB and the VPS.
+ *
+ * Identity: the Firebase UID from the user's ID token. The VPS verifies that token
+ * with firebase-admin and enforces the same company ownership rules Firebase does.
+ * Licensing therefore keeps living in Firebase for VPS companies too.
+ */
+
+const MAX_BATCH = 400;
+const PULL_PAGE = 500;
+const REQUEST_TIMEOUT_MS = 30000;
+const POLL_INTERVAL_MS = 45000;
+const LAST_PULL_KEY = (companyId) => `accpro_vps_lastpull_${companyId}`;
+
+const sqliteEnabled = (() => { try { return sqliteBridge.isAvailable(); } catch { return false; } })();
+const timers = new Map();
+
+// ──────────────────────────────────────────────────────────────── transport
+
+let authPromise = null;
+
+const ensureAuth = async () => {
+    if (!authPromise) {
+        authPromise = (async () => {
+            if (auth.currentUser) return auth.currentUser;
+            return await new Promise((resolve, reject) => {
+                const unsub = onAuthStateChanged(auth, (user) => {
+                    if (user) { unsub(); resolve(user); }
+                });
+                signInAnonymously(auth).catch((err) => { unsub(); reject(err); });
+            });
+        })().catch((err) => { authPromise = null; throw err; });
+    }
+    return authPromise;
+};
+
+const request = async (path, { method = 'GET', body, query } = {}) => {
+    const base = getVpsBaseUrl();
+    if (!base) throw new Error('ACCPRO VPS is not configured (set accpro_vps_base or VITE_ACCPRO_VPS_URL).');
+
+    const user = await ensureAuth();
+    let token = '';
+    try { token = await user.getIdToken(); } catch { token = ''; }
+
+    const url = new URL(base + path);
+    if (query) {
+        Object.entries(query).forEach(([key, value]) => {
+            if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
+        });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+        const res = await fetch(url.toString(), {
+            method,
+            headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { Authorization: `Bearer ${token}` } : {})
+            },
+            body: body === undefined ? undefined : JSON.stringify(body),
+            signal: controller.signal
+        });
+        const text = await res.text();
+        let payload = null;
+        try { payload = text ? JSON.parse(text) : null; } catch { payload = { raw: text }; }
+        if (!res.ok) {
+            const message = payload?.error || `${method} ${path} failed (${res.status})`;
+            throw new Error(message);
+        }
+        return payload;
+    } finally {
+        clearTimeout(timer);
+    }
+};
+
+export const isVpsReachable = async () => {
+    try { await request('/api/accpro/health'); return true; } catch { return false; }
+};
+
+// ──────────────────────────────────────────────────────────────── registry
+
+export const registerCompanyLiveOnVps = async ({ companyId, companyName, stats, createdBy }) => {
+    return request('/api/accpro/registry', {
+        method: 'POST',
+        body: { companyId, name: companyName, stats: stats || null, createdBy: createdBy || '' }
+    });
+};
+
+export const fetchLiveCompaniesFromVps = async () => {
+    try {
+        const res = await request('/api/accpro/registry');
+        return (res?.companies || []).map((company) => ({ ...company, syncBackend: 'vps', cloudVisible: true }));
+    } catch (e) {
+        console.warn('[VPS] Could not read registry:', e?.message || e);
+        return [];
+    }
+};
+
+export const updateLiveCompanyStats = async (companyId, stats) => {
+    try {
+        return await request(`/api/accpro/registry/${encodeURIComponent(companyId)}`, { method: 'PATCH', body: { stats } });
+    } catch (e) {
+        return { success: false, error: e?.message || String(e) };
+    }
+};
+
+export const removeCompanyFromFirebase = async (companyId) => {
+    try {
+        await request(`/api/accpro/company/${encodeURIComponent(companyId)}`, { method: 'DELETE' });
+        return { success: true };
+    } catch (e) {
+        return { success: false, error: e?.message || String(e) };
+    }
+};
+
+// ──────────────────────────────────────────────────────────────── records
+
+const toWire = (rxdoc) => {
+    const doc = rxdoc.toJSON ? rxdoc.toJSON() : rxdoc;
+    return {
+        id: doc.id,
+        collectionName: doc.collectionName || '',
+        data: doc.data !== undefined ? doc.data : {},
+        timestamp: Number(doc.timestamp) || 0,
+        lastSync: Number(doc.lastSync) || 0
+    };
+};
+
+const pushRecords = async (companyId, docs, onProgress) => {
+    let uploaded = 0;
+    for (let i = 0; i < docs.length; i += MAX_BATCH) {
+        const chunk = docs.slice(i, i + MAX_BATCH).map(toWire);
+        await request(`/api/accpro/company/${encodeURIComponent(companyId)}/records`, {
+            method: 'POST',
+            body: { records: chunk }
+        });
+        uploaded += chunk.length;
+        if (onProgress) onProgress(uploaded, docs.length);
+    }
+    return uploaded;
+};
+
+const readLastPull = (companyId) => {
+    try { return Number(localStorage.getItem(LAST_PULL_KEY(companyId)) || 0) || 0; } catch { return 0; }
+};
+
+const writeLastPull = (companyId, value) => {
+    try { localStorage.setItem(LAST_PULL_KEY(companyId), String(value)); } catch { /* ignore */ }
+};
+
+const applyPulledRecords = async (companyId, records) => {
+    if (!Array.isArray(records) || records.length === 0) return 0;
+    const companyDb = await getCompanyDB(companyId);
+    if (!companyDb?.offline_records) throw new Error('Could not access company database.');
+
+    const ids = records.map((record) => record.id);
+    const existing = await companyDb.offline_records.findByIds(ids);
+    const getExisting = (id) => (existing && typeof existing.get === 'function' ? existing.get(id) : existing?.[id]);
+
+    const now = Date.now();
+    const toInsert = [];
+    let applied = 0;
+    const mirrored = [];
+
+    for (const record of records) {
+        if (!record?.id) continue;
+        const local = getExisting(record.id);
+
+        if (record.deleted) {
+            if (local) { try { await local.remove(); } catch { /* already gone */ } }
+            continue;
+        }
+
+        if (!local) {
+            toInsert.push({
+                id: record.id,
+                collectionName: record.collectionName || 'unknown',
+                data: record.data || {},
+                timestamp: Number(record.timestamp) || now,
+                // Marked as synced so the next push does not bounce it straight back.
+                lastSync: now
+            });
+            continue;
+        }
+
+        const localJson = local.toJSON ? local.toJSON() : local;
+        if ((Number(record.timestamp) || 0) > (Number(localJson.timestamp) || 0)) {
+            try {
+                await local.incrementalPatch({
+                    collectionName: record.collectionName || localJson.collectionName,
+                    data: record.data || {},
+                    timestamp: Number(record.timestamp) || now,
+                    lastSync: now
+                });
+                applied++;
+                mirrored.push({ ...record, lastSync: now });
+            } catch (e) {
+                console.warn(`[VPS] Could not update record ${record.id}:`, e?.message || e);
+            }
+        }
+    }
+
+    if (toInsert.length) {
+        try {
+            await companyDb.offline_records.bulkInsert(toInsert);
+            applied += toInsert.length;
+            mirrored.push(...toInsert);
+        } catch {
+            for (const doc of toInsert) {
+                try { await companyDb.offline_records.insert(doc); applied++; mirrored.push(doc); }
+                catch { /* already present */ }
+            }
+        }
+    }
+
+    if (sqliteEnabled && mirrored.length) {
+        try { await sqliteBridge.putRecords(String(companyId), mirrored); } catch { /* non-fatal */ }
+    }
+
+    return applied;
+};
+
+const pullRecords = async (companyId, since, onProgress) => {
+    let cursor = Number(since) || 0;
+    let pulled = 0;
+    for (;;) {
+        const res = await request(`/api/accpro/company/${encodeURIComponent(companyId)}/records`, {
+            query: { since: cursor, limit: PULL_PAGE }
+        });
+        const records = res?.records || [];
+        if (!records.length) break;
+
+        pulled += await applyPulledRecords(companyId, records);
+        const next = Number(res?.cursor ?? records.reduce((max, r) => Math.max(max, Number(r.lastSync) || 0), cursor));
+        if (!res?.hasMore || next <= cursor) {
+            cursor = Math.max(cursor, next);
+            break;
+        }
+        cursor = next;
+        if (onProgress) onProgress(pulled);
+    }
+    writeLastPull(companyId, cursor || Date.now());
+    return pulled;
+};
+
+// ──────────────────────────────────────────────────────────── public API
+
+const companyStats = (docs) => {
+    const ledgerCols = ['parties', 'accounts', 'expenses', 'income_accounts', 'capital_accounts', 'asset_accounts', 'ledgers'];
+    const voucherCols = ['invoices', 'payments', 'journal_vouchers', 'stock_journals', 'vouchers'];
+    const ledgerDocs = docs.filter((d) => ledgerCols.includes(d.collectionName));
+    const voucherDocs = docs.filter((d) => voucherCols.includes(d.collectionName));
+    return {
+        ledgers: ledgerDocs.length,
+        vouchers: voucherDocs.length,
+        logs: docs.filter((d) => d.collectionName === 'audit_logs' || d.collectionName === 'system_logs').length,
+        records: docs.length,
+        lastSyncedAt: Date.now()
+    };
+};
+
+export const makeCompanyLive = async (companyId, companyName, onProgress) => {
+    try {
+        const master = await getMasterDB();
+        const existing = await master.companies.findOne({ selector: { id: companyId } }).exec();
+        if (!existing) return { success: false, error: 'Company not found in local registry' };
+
+        let allDocs = [];
+        const companyDb = await getCompanyDB(companyId);
+        if (companyDb?.offline_records) allDocs = await companyDb.offline_records.find().exec();
+
+        const stats = companyStats(allDocs);
+        const name = String(companyName || existing.name || 'Untitled Company').trim();
+
+        if (onProgress) {
+            onProgress(0, allDocs.length, {
+                ledgers: 0, totalLedgers: stats.ledgers,
+                vouchers: 0, totalVouchers: stats.vouchers
+            });
+        }
+
+        const uploaded = await pushRecords(companyId, allDocs, (cur, total) => {
+            if (onProgress) {
+                onProgress(cur, total, {
+                    ledgers: Math.round((stats.ledgers * cur) / Math.max(1, total)),
+                    totalLedgers: stats.ledgers,
+                    vouchers: Math.round((stats.vouchers * cur) / Math.max(1, total)),
+                    totalVouchers: stats.vouchers
+                });
+            }
+        });
+
+        await registerCompanyLiveOnVps({
+            companyId,
+            companyName: name,
+            stats,
+            createdBy: existing.createdBy || ''
+        });
+
+        const now = Date.now();
+        await Promise.all(allDocs.map((rxdoc) => rxdoc.incrementalPatch({ lastSync: now }).catch(() => {})));
+
+        const settings = existing.toJSON().settings || {};
+        try {
+            await existing.incrementalPatch({
+                settings: {
+                    ...settings,
+                    isLive: true,
+                    syncBackend: 'vps',
+                    backgroundSyncEnabled: settings.backgroundSyncEnabled ?? true
+                }
+            });
+        } catch (patchErr) {
+            console.warn('[VPS] Could not mark company live locally:', patchErr?.message || patchErr);
+        }
+        rememberSyncBackend(companyId, 'vps');
+
+        return { success: true, uploaded, syncBackend: 'vps' };
+    } catch (err) {
+        console.error('[VPS] makeCompanyLive failed:', err);
+        return { success: false, error: err?.message || String(err) };
+    }
+};
+
+export const syncCompanyDataDelta = async (companyId, onProgress) => {
+    try {
+        const companyDb = await getCompanyDB(companyId);
+        if (!companyDb) throw new Error('Could not access company database.');
+
+        const allDocs = await companyDb.offline_records.find().exec();
+        const delta = allDocs.filter((rxdoc) => {
+            const doc = rxdoc.toJSON();
+            return !doc.lastSync || doc.lastSync < (doc.timestamp || 0);
+        });
+
+        if (delta.length === 0) return { success: true, count: 0 };
+
+        const now = Date.now();
+        const count = await pushRecords(companyId, delta, onProgress);
+        await Promise.all(delta.map((rxdoc) => rxdoc.incrementalPatch({ lastSync: now }).catch(() => {})));
+        return { success: true, count };
+    } catch (err) {
+        console.error('[VPS DELTA] Failed:', err);
+        return { success: false, error: err?.message || String(err) };
+    }
+};
+
+export const forceFullResync = async (companyId, onProgress) => {
+    try {
+        const companyDb = await getCompanyDB(companyId);
+        if (!companyDb) throw new Error('Could not access company database.');
+
+        const allDocs = await companyDb.offline_records.find().exec();
+        const now = Date.now();
+        const count = await pushRecords(companyId, allDocs, onProgress);
+        await Promise.all(allDocs.map((rxdoc) => rxdoc.incrementalPatch({ lastSync: now }).catch(() => {})));
+        writeLastPull(companyId, 0);
+        return { success: true, count };
+    } catch (err) {
+        console.error('[VPS FULL RESYNC] Failed:', err);
+        return { success: false, error: err?.message || String(err) };
+    }
+};
+
+export const downloadLiveCompany = async (companyId, companyName, onProgress) => {
+    try {
+        // Phase 1: the company must already exist locally (created by the user). Pulling a
+        // brand-new company into an empty registry is a separate flow.
+        const master = await getMasterDB();
+        const local = await master.companies.findOne({ selector: { id: companyId } }).exec();
+        if (!local) {
+            return {
+                success: false,
+                error: `"${companyName || companyId}" is not on this PC yet. Create the company first, then sync.`
+            };
+        }
+        writeLastPull(companyId, 0);
+        const pulled = await pullRecords(companyId, 0, onProgress);
+        return { success: true, downloaded: pulled };
+    } catch (err) {
+        console.error('[VPS DOWNLOAD] Failed:', err);
+        return { success: false, error: err?.message || String(err) };
+    }
+};
+
+export const startLiveSync = async (companyId) => {
+    stopLiveSync(companyId);
+    const tick = async () => {
+        try {
+            await syncCompanyDataDelta(companyId);
+            await pullRecords(companyId, readLastPull(companyId));
+        } catch (e) {
+            console.warn(`[VPS] Background sync failed for ${companyId}:`, e?.message || e);
+        }
+    };
+    timers.set(companyId, setInterval(tick, POLL_INTERVAL_MS));
+    tick();
+};
+
+export const stopLiveSync = (companyId) => {
+    const timer = timers.get(companyId);
+    if (timer) clearInterval(timer);
+    timers.delete(companyId);
+};
+
+export const abortCompanySync = async () => ({ success: true });
+
+// Recycle-bin / cloud-backup flows are Firebase-specific for now; VPS companies
+// fail loudly instead of silently doing the wrong thing.
+const notImplemented = (what) => async () => ({
+    success: false,
+    error: `${what} is not available for WHATANAGENT VPS companies yet.`
+});
+
+export const exportCloudCompanyFullBackup = notImplemented('Cloud backup export');
+export const moveCompanyToCloudRecycleBin = notImplemented('Cloud recycle bin');
+export const restoreCompanyFromCloudRecycleBin = notImplemented('Cloud recycle bin restore');
+export const purgeExpiredRecycleBinCompanies = async () => ({ success: true, purged: 0 });
+
+export const registerCompanyAsLiveInFirestore = registerCompanyLiveOnVps;
