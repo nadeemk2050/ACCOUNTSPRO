@@ -21,9 +21,9 @@ const MAX_BATCH = 2000;          // records per request (server accepts up to 20
 const PUSH_CONCURRENCY = 3;      // uploads in flight at once
 const PULL_PAGE = 500;
 const REQUEST_TIMEOUT_MS = 30000;
-const POLL_INTERVAL_MS = 45000;   // fallback poll (the live stream does the real work)
-const PUSH_DEBOUNCE_MS = 800;     // a saved voucher is pushed almost immediately
-const STREAM_RETRY_MS = 5000;     // reconnect delay when the stream drops
+const POLL_INTERVAL_MS = 15000;   // fallback poll (the live stream is the primary path)
+const PUSH_DEBOUNCE_MS = 80;      // saved vouchers are uploaded almost immediately
+const STREAM_RETRY_MS = 1500;     // reconnect quickly after a network interruption
 const LAST_PULL_KEY = (companyId) => `accpro_vps_lastpull_${companyId}`;
 
 /** Stable per-browser id, so the stream can skip notifications we caused ourselves. */
