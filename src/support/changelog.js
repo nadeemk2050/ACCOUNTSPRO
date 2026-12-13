@@ -28,6 +28,15 @@ export const CHANGE_KINDS = {
 
 export const CHANGELOG = [
     {
+        version: '2.8.39',
+        date: '2026-12-13',
+        title: 'Instant VPS record delivery',
+        items: [
+            { kind: 'improve', text: 'VPS live sync now delivers changed voucher and ledger records directly through WebSocket for faster updates between computers.' },
+            { kind: 'improve', text: 'SSE and fallback polling remain in place for compatibility if a network or proxy cannot use WebSocket.' }
+        ]
+    },
+    {
         version: '2.8.38',
         date: '2026-12-13',
         title: 'Faster VPS live sync',
