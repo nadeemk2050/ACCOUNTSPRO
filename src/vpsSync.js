@@ -21,11 +21,15 @@ const MAX_BATCH = 2000;          // records per request (server accepts up to 20
 const PUSH_CONCURRENCY = 3;      // uploads in flight at once
 const PULL_PAGE = 500;
 const REQUEST_TIMEOUT_MS = 30000;
-const POLL_INTERVAL_MS = 45000;
+const POLL_INTERVAL_MS = 45000;   // fallback poll (the live stream does the real work)
+const PUSH_DEBOUNCE_MS = 800;     // a saved voucher is pushed almost immediately
+const STREAM_RETRY_MS = 5000;     // reconnect delay when the stream drops
 const LAST_PULL_KEY = (companyId) => `accpro_vps_lastpull_${companyId}`;
 
 const sqliteEnabled = (() => { try { return sqliteBridge.isAvailable(); } catch { return false; } })();
 const timers = new Map();
+const sessions = new Map();      // companyId -> live-sync session (watcher + stream)
+const pullInFlight = new Set();  // companies pulling right now (suppresses echo pushes)
 
 // ──────────────────────────────────────────────────────────────── transport
 
@@ -295,6 +299,10 @@ const pullRecords = async (companyId, since, onProgress) => {
         if (!records.length) break;
 
         pulled += await applyPulledRecords(companyId, records);
+
+        // Records that just arrived must not be echoed back by the change watcher.
+        const pulledMax = records.reduce((max, r) => Math.max(max, Number(r.timestamp) || 0), 0);
+        if (pulledMax) writePushedWatermark(companyId, Math.max(readPushedWatermark(companyId), pulledMax));
         const next = Number(res?.cursor ?? records.reduce((max, r) => Math.max(max, Number(r.lastSync) || 0), cursor));
         if (!res?.hasMore || next <= cursor) {
             cursor = Math.max(cursor, next);
@@ -485,24 +493,162 @@ export const downloadLiveCompany = async (companyId, companyName, onProgress) =>
     }
 };
 
+const pullNow = async (companyId) => {
+    const session = sessions.get(companyId);
+    if (session?.stopped) return;
+    if (pullInFlight.has(companyId)) return;
+    pullInFlight.add(companyId);
+    try {
+        await pullRecords(companyId, readLastPull(companyId));
+    } catch (e) {
+        console.warn(`[VPS] Pull failed for ${companyId}:`, e?.message || e);
+    } finally {
+        pullInFlight.delete(companyId);
+    }
+};
+
+/** Upload just the documents that changed locally, moments after they change. */
+const flushPending = async (companyId) => {
+    const session = sessions.get(companyId);
+    if (!session || session.stopped) return;
+
+    const ids = Array.from(session.pending);
+    session.pending.clear();
+    if (!ids.length) return;
+
+    try {
+        const companyDb = await getCompanyDB(companyId);
+        if (!companyDb?.offline_records) return;
+
+        const found = await companyDb.offline_records.findByIds(ids);
+        const docs = ids
+            .map((id) => (found && typeof found.get === 'function' ? found.get(id) : found?.[id]))
+            .filter(Boolean);
+        if (!docs.length) return;
+
+        const watermark = readPushedWatermark(companyId);
+        const fresh = docs.filter((doc) => {
+            const ts = Number(doc.toJSON().timestamp) || 0;
+            return !ts || ts > watermark;
+        });
+        if (!fresh.length) return;
+
+        await pushRecords(companyId, fresh);
+        writePushedWatermark(companyId, Math.max(watermark, maxTimestamp(fresh.map((d) => d.toJSON()))));
+    } catch (e) {
+        console.warn(`[VPS] Instant push failed for ${companyId}:`, e?.message || e);
+    }
+};
+
+/**
+ * Live change feed. Uses fetch + ReadableStream instead of EventSource so the
+ * Authorization and licence headers can be sent as usual.
+ */
+const startRecordStream = (companyId, session) => {
+    const controller = new AbortController();
+    let aborted = false;
+
+    (async () => {
+        while (!aborted && !session.stopped) {
+            try {
+                const base = getVpsBaseUrl();
+                if (!base) throw new Error('VPS not configured');
+
+                const user = await ensureAuth();
+                const token = await user.getIdToken();
+                const licence = (typeof window !== 'undefined' && window.accproLicense) || {};
+
+                const url = new URL(`${base}/api/accpro/company/${encodeURIComponent(companyId)}/stream`);
+                if (licence.email) url.searchParams.set('licenseEmail', String(licence.email));
+                if (licence.serialKey) url.searchParams.set('licenseKey', String(licence.serialKey));
+
+                const res = await fetch(url.toString(), {
+                    headers: {
+                        Accept: 'text/event-stream',
+                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                        ...(licence.email ? { 'X-Accpro-License-Email': String(licence.email) } : {}),
+                        ...(licence.serialKey ? { 'X-Accpro-License-Key': String(licence.serialKey) } : {})
+                    },
+                    signal: controller.signal
+                });
+                if (!res.ok || !res.body) throw new Error(`stream ${res.status}`);
+
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+
+                    let index;
+                    while ((index = buffer.indexOf('\n\n')) >= 0) {
+                        const message = buffer.slice(0, index);
+                        buffer = buffer.slice(index + 2);
+                        const dataLine = message.split('\n').find((line) => line.startsWith('data:'));
+                        if (!dataLine) continue; // heartbeat comment
+                        await pullNow(companyId);
+                    }
+                }
+            } catch (e) {
+                if (aborted || session.stopped) return;
+                console.warn(`[VPS] Live stream lost for ${companyId}, retrying:`, e?.message || e);
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, STREAM_RETRY_MS));
+        }
+    })();
+
+    return () => {
+        aborted = true;
+        try { controller.abort(); } catch { /* already closed */ }
+    };
+};
+
 export const startLiveSync = async (companyId) => {
     stopLiveSync(companyId);
-    const tick = async () => {
-        try {
-            await syncCompanyDataDelta(companyId);
-            await pullRecords(companyId, readLastPull(companyId));
-        } catch (e) {
-            console.warn(`[VPS] Background sync failed for ${companyId}:`, e?.message || e);
+
+    const session = { stopped: false, pending: new Set(), flushTimer: null, watcher: null, timer: null, abortStream: null };
+    sessions.set(companyId, session);
+
+    // 1. Instant push: a saved voucher is uploaded ~800 ms later.
+    try {
+        const companyDb = await getCompanyDB(companyId);
+        if (companyDb?.offline_records) {
+            session.watcher = companyDb.offline_records.$.subscribe((changeEvent) => {
+                if (session.stopped || pullInFlight.has(companyId)) return;
+                const id = changeEvent?.documentId;
+                if (!id) return;
+                session.pending.add(id);
+                if (session.flushTimer) clearTimeout(session.flushTimer);
+                session.flushTimer = setTimeout(() => { flushPending(companyId); }, PUSH_DEBOUNCE_MS);
+            });
         }
-    };
-    timers.set(companyId, setInterval(tick, POLL_INTERVAL_MS));
-    tick();
+    } catch (e) {
+        console.warn(`[VPS] Could not watch ${companyId}:`, e?.message || e);
+    }
+
+    // 2. Instant pull: the server pings on every change; polling is only a fallback.
+    session.abortStream = startRecordStream(companyId, session);
+    session.timer = setInterval(() => { pullNow(companyId); }, POLL_INTERVAL_MS);
+
+    pullNow(companyId);
 };
 
 export const stopLiveSync = (companyId) => {
+    const session = sessions.get(companyId);
+    if (session) {
+        session.stopped = true;
+        if (session.timer) clearInterval(session.timer);
+        if (session.flushTimer) clearTimeout(session.flushTimer);
+        try { session.watcher?.unsubscribe?.(); } catch { /* ignore */ }
+        try { session.abortStream?.(); } catch { /* ignore */ }
+        sessions.delete(companyId);
+    }
+
     const timer = timers.get(companyId);
-    if (timer) clearInterval(timer);
-    timers.delete(companyId);
+    if (timer) { clearInterval(timer); timers.delete(companyId); }
 };
 
 export const abortCompanySync = async () => ({ success: true });
