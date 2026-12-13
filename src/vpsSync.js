@@ -617,6 +617,98 @@ const flushPending = async (companyId) => {
  * Live change feed. Uses fetch + ReadableStream instead of EventSource so the
  * Authorization and licence headers can be sent as usual.
  */
+const startRecordSocket = (companyId, session) => {
+    let socket = null;
+    let aborted = false;
+    let delay = STREAM_RETRY_MS;
+    let reconnectTimer = null;
+    let fallbackStarted = false;
+
+    const startFallback = () => {
+        if (aborted || session.stopped || fallbackStarted) return;
+        fallbackStarted = true;
+        session.abortStream = startRecordStream(companyId, session);
+    };
+
+    const connect = async () => {
+        if (aborted || session.stopped) return;
+        try {
+            const base = getVpsBaseUrl();
+            if (!base) throw new Error('VPS not configured');
+
+            const user = await ensureAuth();
+            const token = await user.getIdToken();
+            const licence = (typeof window !== 'undefined' && window.accproLicense) || {};
+            const protocol = base.startsWith('https://') ? 'wss://' : 'ws://';
+            const wsBase = protocol + base.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+            const url = new URL(`${wsBase}/api/accpro/ws/${encodeURIComponent(companyId)}`);
+            url.searchParams.set('token', token);
+            if (licence.email) url.searchParams.set('licenseEmail', String(licence.email));
+            if (licence.serialKey) url.searchParams.set('licenseKey', String(licence.serialKey));
+
+            socket = new WebSocket(url.toString());
+            socket.onopen = () => {
+                delay = STREAM_RETRY_MS;
+                fallbackStarted = false;
+                if (session.abortStream) {
+                    try { session.abortStream(); } catch { /* already closed */ }
+                    session.abortStream = null;
+                }
+            };
+            socket.onmessage = async (event) => {
+                try {
+                    const payload = JSON.parse(String(event.data || '{}'));
+                    const origin = payload?.origin || '';
+                    if (origin && origin === DEVICE_ID) return;
+
+                    if (Array.isArray(payload?.records) && payload.records.length) {
+                        await applyPulledRecords(companyId, payload.records);
+                        const cursor = Number(payload.cursor) || 0;
+                        if (cursor) writeLastPull(companyId, cursor);
+                        const pushedMax = payload.records.reduce((max, record) =>
+                            Math.max(max, Number(record.timestamp) || 0), 0);
+                        if (pushedMax) {
+                            writePushedWatermark(companyId, Math.max(readPushedWatermark(companyId), pushedMax));
+                        }
+                    } else if (payload?.connected) {
+                        return;
+                    } else {
+                        await pullNow(companyId);
+                    }
+                } catch (e) {
+                    console.warn('[VPS] WebSocket change handling failed:', e?.message || e);
+                    await pullNow(companyId);
+                }
+            };
+            socket.onerror = () => {
+                try { socket.close(); } catch { /* already closed */ }
+            };
+            socket.onclose = () => {
+                if (aborted || session.stopped) return;
+                reconnectTimer = setTimeout(connect, delay);
+                delay = Math.min(delay * 2, 30000);
+                startFallback();
+            };
+        } catch (e) {
+            console.warn('[VPS] WebSocket connection failed:', e?.message || e);
+            reconnectTimer = setTimeout(connect, delay);
+            delay = Math.min(delay * 2, 30000);
+            startFallback();
+        }
+    };
+
+    connect();
+    return () => {
+        aborted = true;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        try { socket?.close(); } catch { /* already closed */ }
+        if (session.abortStream) {
+            try { session.abortStream(); } catch { /* already closed */ }
+            session.abortStream = null;
+        }
+    };
+};
+
 const startRecordStream = (companyId, session) => {
     const controller = new AbortController();
     let aborted = false;
@@ -664,11 +756,23 @@ const startRecordStream = (companyId, session) => {
                         const dataLine = message.split('\n').find((line) => line.startsWith('data:'));
                         if (!dataLine) continue; // heartbeat comment
 
-                        let origin = '';
-                        try { origin = JSON.parse(dataLine.slice(5).trim())?.origin || ''; } catch { origin = ''; }
+                        let payload = {};
+                        try { payload = JSON.parse(dataLine.slice(5).trim()) || {}; } catch { payload = {}; }
+                        const origin = payload?.origin || '';
                         if (origin && origin === DEVICE_ID) continue; // our own push
 
-                        await pullNow(companyId);
+                        if (Array.isArray(payload?.records) && payload.records.length) {
+                            await applyPulledRecords(companyId, payload.records);
+                            const cursor = Number(payload.cursor) || 0;
+                            if (cursor) writeLastPull(companyId, cursor);
+                            const pushedMax = payload.records.reduce((max, record) =>
+                                Math.max(max, Number(record.timestamp) || 0), 0);
+                            if (pushedMax) {
+                                writePushedWatermark(companyId, Math.max(readPushedWatermark(companyId), pushedMax));
+                            }
+                        } else {
+                            await pullNow(companyId);
+                        }
                     }
                 }
             } catch (e) {
@@ -690,7 +794,7 @@ const startRecordStream = (companyId, session) => {
 export const startLiveSync = async (companyId) => {
     stopLiveSync(companyId);
 
-    const session = { stopped: false, pending: new Set(), flushTimer: null, watcher: null, timer: null, abortStream: null };
+    const session = { stopped: false, pending: new Set(), flushTimer: null, watcher: null, timer: null, abortStream: null, abortSocket: null };
     sessions.set(companyId, session);
 
     // 1. Instant push: a saved voucher is uploaded ~800 ms later.
@@ -712,8 +816,9 @@ export const startLiveSync = async (companyId) => {
         console.warn(`[VPS] Could not watch ${companyId}:`, e?.message || e);
     }
 
-    // 2. Instant pull: the server pings on every change; polling is only a fallback.
-    session.abortStream = startRecordStream(companyId, session);
+    // 2. Instant pull: WebSocket carries the changed records directly. SSE
+    // remains a fallback for networks/proxies that do not permit WebSockets.
+    session.abortSocket = startRecordSocket(companyId, session);
     session.timer = setInterval(() => { pullNow(companyId); }, POLL_INTERVAL_MS);
 
     pullNow(companyId);
@@ -727,6 +832,7 @@ export const stopLiveSync = (companyId) => {
         if (session.flushTimer) clearTimeout(session.flushTimer);
         try { session.watcher?.unsubscribe?.(); } catch { /* ignore */ }
         try { session.abortStream?.(); } catch { /* ignore */ }
+        try { session.abortSocket?.(); } catch { /* ignore */ }
         sessions.delete(companyId);
     }
 
