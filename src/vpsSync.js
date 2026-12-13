@@ -146,10 +146,25 @@ const toWire = (rxdoc) => {
     };
 };
 
-const patchChunkSynced = async (chunkDocs) => {
-    const now = Date.now();
-    await Promise.all(chunkDocs.map((doc) => doc.incrementalPatch({ lastSync: now }).catch(() => {})));
+const PUSHED_KEY = (companyId) => `accpro_vps_pushed_${companyId}`;
+
+/**
+ * Everything with timestamp <= this watermark is already on the VPS. Using one
+ * per-company number instead of writing lastSync on every record keeps a 13k
+ * record upload from doing 13,000 individual IndexedDB writes.
+ */
+const readPushedWatermark = (companyId) => {
+    try { return Number(localStorage.getItem(PUSHED_KEY(companyId)) || 0) || 0; } catch { return 0; }
 };
+
+const writePushedWatermark = (companyId, value) => {
+    try { localStorage.setItem(PUSHED_KEY(companyId), String(Math.max(0, Number(value) || 0))); } catch { /* ignore */ }
+};
+
+const maxTimestamp = (docs) => docs.reduce((max, doc) => {
+    const value = Number(doc?.timestamp) || 0;
+    return value > max ? value : max;
+}, 0);
 
 /**
  * Upload docs in 2000-record chunks, three at a time. Each chunk is marked as
@@ -343,7 +358,10 @@ export const makeCompanyLive = async (companyId, companyName, onProgress) => {
                         totalVouchers: stats.vouchers
                     });
                 }
-            }, name, patchChunkSynced);
+            }, name);
+
+            // One number instead of marking 13,000 records individually.
+            writePushedWatermark(companyId, maxTimestamp(allDocs.map((d) => d.toJSON())));
 
             await registerCompanyLiveOnVps({
                 companyId,
@@ -388,14 +406,19 @@ export const syncCompanyDataDelta = async (companyId, onProgress) => {
         if (!companyDb) throw new Error('Could not access company database.');
 
         const allDocs = await companyDb.offline_records.find().exec();
+        const watermark = readPushedWatermark(companyId);
         const delta = allDocs.filter((rxdoc) => {
             const doc = rxdoc.toJSON();
-            return !doc.lastSync || doc.lastSync < (doc.timestamp || 0);
+            const ts = Number(doc.timestamp) || 0;
+            // Records without a timestamp are pushed once; everything else only when
+            // it is newer than the last successful push.
+            return !ts || ts > watermark;
         });
 
         if (delta.length === 0) return { success: true, count: 0 };
 
-        const count = await pushRecords(companyId, delta, onProgress, '', patchChunkSynced);
+        const count = await pushRecords(companyId, delta, onProgress);
+        writePushedWatermark(companyId, Math.max(watermark, maxTimestamp(delta.map((d) => d.toJSON()))));
         return { success: true, count };
     } catch (err) {
         console.error('[VPS DELTA] Failed:', err);
@@ -409,7 +432,8 @@ export const forceFullResync = async (companyId, onProgress) => {
         if (!companyDb) throw new Error('Could not access company database.');
 
         const allDocs = await companyDb.offline_records.find().exec();
-        const count = await pushRecords(companyId, allDocs, onProgress, '', patchChunkSynced);
+        const count = await pushRecords(companyId, allDocs, onProgress);
+        writePushedWatermark(companyId, maxTimestamp(allDocs.map((d) => d.toJSON())));
         writeLastPull(companyId, 0);
         return { success: true, count };
     } catch (err) {
