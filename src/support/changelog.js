@@ -28,6 +28,15 @@ export const CHANGE_KINDS = {
 
 export const CHANGELOG = [
     {
+        version: '2.8.38',
+        date: '2026-12-13',
+        title: 'Faster VPS live sync',
+        items: [
+            { kind: 'improve', text: 'VPS live sync now sends saved vouchers almost immediately and reconnects faster after an interruption.' },
+            { kind: 'improve', text: 'The VPS fallback poll and stream heartbeat are more frequent, while existing Firebase live-sync behaviour remains unchanged.' }
+        ]
+    },
+    {
         version: '2.8.37',
         date: '2026-12-05',
         title: 'Purchase register and P&L use the exact net purchase value',
