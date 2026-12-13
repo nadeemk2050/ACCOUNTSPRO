@@ -66,6 +66,17 @@ const ensureAuth = async () => {
     return authPromise;
 };
 
+/** gzip a JSON body when it is large enough to be worth it (~64 KB). */
+const gzipBody = async (text) => {
+    if (typeof CompressionStream === 'undefined') return null;
+    try {
+        const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+        return await new Response(stream).arrayBuffer();
+    } catch {
+        return null;
+    }
+};
+
 const request = async (path, { method = 'GET', body, query } = {}) => {
     const base = getVpsBaseUrl();
     if (!base) throw new Error('ACCPRO VPS is not configured (set accpro_vps_base or VITE_ACCPRO_VPS_URL).');
@@ -84,6 +95,18 @@ const request = async (path, { method = 'GET', body, query } = {}) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
+        // Accounting JSON compresses ~6-10x, so big batches are sent gzipped.
+        let requestBody = null;
+        let useGzip = false;
+        if (body !== undefined) {
+            const json = JSON.stringify(body);
+            if (json.length > 65536) {
+                const gzipped = await gzipBody(json);
+                if (gzipped) { requestBody = gzipped; useGzip = true; }
+            }
+            if (!useGzip) requestBody = json;
+        }
+
         const res = await fetch(url.toString(), {
             method,
             headers: {
@@ -96,9 +119,10 @@ const request = async (path, { method = 'GET', body, query } = {}) => {
                 ...(typeof window !== 'undefined' && window.accproLicense?.serialKey
                     ? { 'X-Accpro-License-Key': String(window.accproLicense.serialKey) }
                     : {}),
-                'X-Accpro-Device': DEVICE_ID
+                'X-Accpro-Device': DEVICE_ID,
+                ...(useGzip ? { 'Content-Encoding': 'gzip' } : {})
             },
-            body: body === undefined ? undefined : JSON.stringify(body),
+            body: requestBody === null ? undefined : requestBody,
             signal: controller.signal
         });
         const text = await res.text();
@@ -244,6 +268,7 @@ const applyPulledRecords = async (companyId, records) => {
 
     const now = Date.now();
     const toInsert = [];
+    const toUpdate = [];
     let applied = 0;
     const mirrored = [];
 
@@ -270,17 +295,39 @@ const applyPulledRecords = async (companyId, records) => {
 
         const localJson = local.toJSON ? local.toJSON() : local;
         if ((Number(record.timestamp) || 0) > (Number(localJson.timestamp) || 0)) {
-            try {
-                await local.incrementalPatch({
-                    collectionName: record.collectionName || localJson.collectionName,
-                    data: record.data || {},
-                    timestamp: Number(record.timestamp) || now,
-                    lastSync: now
-                });
-                applied++;
-                mirrored.push({ ...record, lastSync: now });
-            } catch (e) {
-                console.warn(`[VPS] Could not update record ${record.id}:`, e?.message || e);
+            toUpdate.push({
+                id: record.id,
+                collectionName: record.collectionName || localJson.collectionName,
+                data: record.data || {},
+                timestamp: Number(record.timestamp) || now,
+                lastSync: now
+            });
+        }
+    }
+
+    // One bulk write (single IndexedDB transaction) instead of one per document.
+    if (toUpdate.length) {
+        const collection = companyDb.offline_records;
+        try {
+            if (typeof collection.bulkUpsert === 'function') {
+                await collection.bulkUpsert(toUpdate);
+                applied += toUpdate.length;
+                mirrored.push(...toUpdate);
+            } else {
+                for (const doc of toUpdate) {
+                    const local = getExisting(doc.id);
+                    if (!local) continue;
+                    await local.incrementalPatch(doc);
+                    applied++;
+                    mirrored.push(doc);
+                }
+            }
+        } catch (e) {
+            console.warn('[VPS] Bulk update failed, applying records one by one:', e?.message || e);
+            for (const doc of toUpdate) {
+                const local = getExisting(doc.id);
+                if (!local) continue;
+                try { await local.incrementalPatch(doc); applied++; mirrored.push(doc); } catch { /* skip */ }
             }
         }
     }
