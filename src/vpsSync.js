@@ -26,6 +26,22 @@ const PUSH_DEBOUNCE_MS = 800;     // a saved voucher is pushed almost immediatel
 const STREAM_RETRY_MS = 5000;     // reconnect delay when the stream drops
 const LAST_PULL_KEY = (companyId) => `accpro_vps_lastpull_${companyId}`;
 
+/** Stable per-browser id, so the stream can skip notifications we caused ourselves. */
+const DEVICE_ID = (() => {
+    try {
+        let id = localStorage.getItem('accpro_device_id');
+        if (!id) {
+            id = (typeof crypto !== 'undefined' && crypto.randomUUID)
+                ? crypto.randomUUID()
+                : `dev-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            localStorage.setItem('accpro_device_id', id);
+        }
+        return id;
+    } catch {
+        return 'unknown-device';
+    }
+})();
+
 const sqliteEnabled = (() => { try { return sqliteBridge.isAvailable(); } catch { return false; } })();
 const timers = new Map();
 const sessions = new Map();      // companyId -> live-sync session (watcher + stream)
@@ -79,7 +95,8 @@ const request = async (path, { method = 'GET', body, query } = {}) => {
                     : {}),
                 ...(typeof window !== 'undefined' && window.accproLicense?.serialKey
                     ? { 'X-Accpro-License-Key': String(window.accproLicense.serialKey) }
-                    : {})
+                    : {}),
+                'X-Accpro-Device': DEVICE_ID
             },
             body: body === undefined ? undefined : JSON.stringify(body),
             signal: controller.signal
@@ -290,6 +307,9 @@ const applyPulledRecords = async (companyId, records) => {
 
 const pullRecords = async (companyId, since, onProgress) => {
     let cursor = Number(since) || 0;
+    // Cursors used to be millisecond timestamps; seq numbers are small integers.
+    // A legacy value would block every future pull, so start over.
+    if (cursor > 1e12) cursor = 0;
     let pulled = 0;
     for (;;) {
         const res = await request(`/api/accpro/company/${encodeURIComponent(companyId)}/records`, {
@@ -311,7 +331,7 @@ const pullRecords = async (companyId, since, onProgress) => {
         cursor = next;
         if (onProgress) onProgress(pulled);
     }
-    writeLastPull(companyId, cursor || Date.now());
+    writeLastPull(companyId, cursor);
     return pulled;
 };
 
@@ -535,8 +555,14 @@ const flushPending = async (companyId) => {
 
         await pushRecords(companyId, fresh);
         writePushedWatermark(companyId, Math.max(watermark, maxTimestamp(fresh.map((d) => d.toJSON()))));
+        session.retryDelay = 1000;
     } catch (e) {
-        console.warn(`[VPS] Instant push failed for ${companyId}:`, e?.message || e);
+        // Re-queue and retry with backoff instead of waiting for the next poll.
+        ids.forEach((id) => session.pending.add(id));
+        session.retryDelay = Math.min((session.retryDelay || 1000) * 2, 30000);
+        if (session.flushTimer) clearTimeout(session.flushTimer);
+        session.flushTimer = setTimeout(() => { flushPending(companyId); }, session.retryDelay);
+        console.warn(`[VPS] Instant push failed for ${companyId} (retry in ${session.retryDelay} ms):`, e?.message || e);
     }
 };
 
@@ -549,6 +575,7 @@ const startRecordStream = (companyId, session) => {
     let aborted = false;
 
     (async () => {
+        let delay = STREAM_RETRY_MS; // exponential reconnect, capped at 30s
         while (!aborted && !session.stopped) {
             try {
                 const base = getVpsBaseUrl();
@@ -572,6 +599,7 @@ const startRecordStream = (companyId, session) => {
                     signal: controller.signal
                 });
                 if (!res.ok || !res.body) throw new Error(`stream ${res.status}`);
+                delay = STREAM_RETRY_MS;
 
                 const reader = res.body.getReader();
                 const decoder = new TextDecoder();
@@ -588,6 +616,11 @@ const startRecordStream = (companyId, session) => {
                         buffer = buffer.slice(index + 2);
                         const dataLine = message.split('\n').find((line) => line.startsWith('data:'));
                         if (!dataLine) continue; // heartbeat comment
+
+                        let origin = '';
+                        try { origin = JSON.parse(dataLine.slice(5).trim())?.origin || ''; } catch { origin = ''; }
+                        if (origin && origin === DEVICE_ID) continue; // our own push
+
                         await pullNow(companyId);
                     }
                 }
@@ -596,7 +629,8 @@ const startRecordStream = (companyId, session) => {
                 console.warn(`[VPS] Live stream lost for ${companyId}, retrying:`, e?.message || e);
             }
 
-            await new Promise((resolve) => setTimeout(resolve, STREAM_RETRY_MS));
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            delay = Math.min(delay * 2, 30000);
         }
     })();
 
@@ -617,7 +651,9 @@ export const startLiveSync = async (companyId) => {
         const companyDb = await getCompanyDB(companyId);
         if (companyDb?.offline_records) {
             session.watcher = companyDb.offline_records.$.subscribe((changeEvent) => {
-                if (session.stopped || pullInFlight.has(companyId)) return;
+                // Echoes are filtered later by the watermark, so genuine saves are
+                // never dropped just because a pull happens to be running.
+                if (session.stopped) return;
                 const id = changeEvent?.documentId;
                 if (!id) return;
                 session.pending.add(id);
