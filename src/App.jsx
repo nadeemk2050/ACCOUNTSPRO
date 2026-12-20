@@ -9561,11 +9561,25 @@ export default function App() {
         setQuickMasterTarget(target);
     };
 
+    // Merge explicit group records with any virtual group names present on master records
+    const mergeGroupNames = (groupDocs, itemDocs) => {
+        const seen = new Set(['primary']);
+        const out = [];
+        [...(groupDocs || []).map(g => g?.name), ...(itemDocs || []).map(i => i?.group)].forEach(v => {
+            const s = String(v ?? '').trim();
+            const k = s.toLowerCase();
+            if (!k || seen.has(k)) return;
+            seen.add(k);
+            out.push(s);
+        });
+        return out;
+    };
+
     // Options for the quick-create dialog's "type" field (under-group)
     const quickMasterGroupOptions = (coll) => (
-        coll === 'parties' ? (partyGroups || []).map(g => g.name)
-            : coll === 'products' ? (stockGroups || []).map(g => g.name)
-                : (coll === 'expenses' || coll === 'direct_expenses') ? (expenseGroups || []).map(g => g.name)
+        coll === 'parties' ? mergeGroupNames(partyGroups, parties)
+            : coll === 'products' ? mergeGroupNames(stockGroups, products)
+                : (coll === 'expenses' || coll === 'direct_expenses') ? mergeGroupNames(expenseGroups, [...(expenses || []), ...(directExpenseAccounts || [])])
                     : []
     );
 
@@ -13798,7 +13812,7 @@ export default function App() {
                         type: 'select',
                         options: [
                             { value: 'Primary', text: 'Primary' },
-                            ...stockGroups.map(g => ({ value: g.name, text: g.name }))
+                            ...mergeGroupNames(stockGroups, products).map(g => ({ value: g, text: g }))
                         ]
                     },
                     {
@@ -13891,7 +13905,7 @@ export default function App() {
                         type: 'select',
                         options: [
                             { value: 'Primary', text: 'Primary' },
-                            ...stockGroups.map(g => ({ value: g.name, text: g.name }))
+                            ...mergeGroupNames(stockGroups, products).map(g => ({ value: g, text: g }))
                         ]
                     },
                     { name: 'openingStock', label: 'Opening Qty', type: 'number' },
@@ -13925,7 +13939,7 @@ export default function App() {
                         type: 'select',
                         options: [
                             { value: 'Primary', text: 'Primary' },
-                            ...partyGroups.map(g => ({ value: g.name, text: g.name }))
+                            ...mergeGroupNames(partyGroups, parties).map(g => ({ value: g, text: g }))
                         ]
                     },
                     { name: 'openingBalance', label: 'Opening Balance', type: 'number' },
@@ -14091,7 +14105,7 @@ export default function App() {
                         type: 'select',
                         options: [
                             { value: 'Primary', text: 'Primary' },
-                            ...expenseGroups.map(g => ({ value: g.name, text: g.name }))
+                            ...mergeGroupNames(expenseGroups, [...(expenses || []), ...(directExpenseAccounts || [])]).map(g => ({ value: g, text: g }))
                         ]
                     }
                 ]}
@@ -14125,7 +14139,7 @@ export default function App() {
                         type: 'select',
                         options: [
                             { value: 'Primary', text: 'Primary' },
-                            ...expenseGroups.map(g => ({ value: g.name, text: g.name }))
+                            ...mergeGroupNames(expenseGroups, [...(expenses || []), ...(directExpenseAccounts || [])]).map(g => ({ value: g, text: g }))
                         ]
                     }
                 ]}
@@ -34833,6 +34847,14 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
         setPressingGroupName(null);
     };
 
+    const normStockGroupKey = (v) => String(v ?? '').trim().toLowerCase();
+    const resolveStockGroupName = (rawName) => {
+        const k = normStockGroupKey(rawName);
+        if (!k || k === 'primary') return 'Primary';
+        const match = (stockGroups || []).find(g => normStockGroupKey(g.name) === k);
+        return match ? match.name : String(rawName ?? '').trim();
+    };
+
     // ✅ SOLID HIERARCHY CLASSIFICATION RULE:
     //  • Under Nothing ("") or "Primary" -> PARENT ITSELF
     //  • Under a root group "P"          -> SUB GROUP WITH PARENT "P"
@@ -34917,7 +34939,7 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
         setEditingStockGroup(g);
         setGroupForm({
             name: g.name || '',
-            parent: g.parent || 'Primary',
+            parent: resolveStockGroupName(g.parent),
             shouldQuantities: g.shouldQuantities === 'No' ? 'No' : 'Yes',
             shouldValues: g.shouldValues === 'No' ? 'No' : 'Yes',
             addInwardQty: g.addInwardQty === 'No' ? 'No' : 'Yes',
@@ -35405,8 +35427,9 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
                 return { openQty: true, openVal: true, inQty: true, inVal: true, outQty: true, outVal: true, closingQty: true, closingVal: true };
             }
             visited.add(name);
-            const g = stockGroups.find(x => x.name === name);
-            if (!g || !g.parent || g.parent.toLowerCase() === 'primary') {
+            const targetKey = normStockGroupKey(name);
+            const g = stockGroups.find(x => normStockGroupKey(x.name) === targetKey);
+            if (!g || !g.parent || normStockGroupKey(g.parent) === 'primary') {
                 const res = {
                     openQty: g ? g.shouldQuantities !== 'No' : true,
                     openVal: g ? g.shouldValues !== 'No' : true,
@@ -35447,11 +35470,13 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
 
         // Always exclude the synthetic 'Primary' group — items without a group appear at root level
         // Case-insensitive so it works regardless of how 'Primary' is stored in local RxDB
-        const isPrimaryGroup = (name) => (name || '').toLowerCase() === 'primary';
+        const isPrimaryGroup = (name) => normStockGroupKey(name) === 'primary';
         const effectiveStockGroups = stockGroups.filter(g => !isPrimaryGroup(g.name));
 
         const groupsMap = {};
+        const canonicalByKey = {};
         effectiveStockGroups.forEach(g => {
+            canonicalByKey[normStockGroupKey(g.name)] = g.name;
             groupsMap[g.name] = {
                 type: 'group',
                 id: g.id,
@@ -35485,8 +35510,8 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
 
         // Add Direct Items to their own Group (always show full item totals on the group's own row)
         activeItems.forEach(item => {
-            const gName = item.group || 'Primary';
-            if (groupsMap[gName]) {
+            const gName = canonicalByKey[normStockGroupKey(item.group)];
+            if (gName && groupsMap[gName]) {
                 const g = groupsMap[gName];
                 g.openingQty += (item.openingQty || 0);
                 g.openingVal += (item.openingVal || 0);
@@ -35506,7 +35531,8 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
             const g = groupsMap[gName];
             if (!g || g.hasConsolidated) return;
 
-            const subGroups = effectiveStockGroups.filter(sg => sg.parent === gName);
+            const targetKey = normStockGroupKey(gName);
+            const subGroups = effectiveStockGroups.filter(sg => normStockGroupKey(sg.parent) === targetKey);
             subGroups.forEach(sg => {
                 consolidate(sg.name);
                 const sub = groupsMap[sg.name];
@@ -35537,7 +35563,10 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
         };
 
         const rootGroupNames = effectiveStockGroups
-            .filter(g => !g.parent || isPrimaryGroup(g.parent) || !groupsMap[g.parent])
+            .filter(g => {
+                const pk = normStockGroupKey(g.parent);
+                return !pk || pk === 'primary' || !canonicalByKey[pk];
+            })
             .map(g => g.name);
         rootGroupNames.forEach(name => consolidate(name));
 
@@ -35587,10 +35616,11 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
 
             if (expandedGroups.has(gName)) {
                 // Expanded: Show Children
-                const subGroups = stockGroups.filter(sg => sg.parent === gName).sort((a, b) => a.name.localeCompare(b.name));
+                const targetKey = normStockGroupKey(gName);
+                const subGroups = stockGroups.filter(sg => normStockGroupKey(sg.parent) === targetKey).sort((a, b) => a.name.localeCompare(b.name));
                 subGroups.forEach(sg => flatten(sg.name, level + 1));
 
-                const items = activeItems.filter(i => i.group === gName).sort((a, b) => a.name.localeCompare(b.name));
+                const items = activeItems.filter(i => normStockGroupKey(i.group) === targetKey).sort((a, b) => a.name.localeCompare(b.name));
                 items.forEach(i => result.push({ type: 'item', ...i, level: level + 1 }));
             }
         };
@@ -35608,11 +35638,12 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
                 result.push({ ...group, level });
 
                 if (expandedGroups.has(parentName)) {
-                    stockGroups.filter(sg => sg.parent === parentName)
+                    const pKey = normStockGroupKey(parentName);
+                    stockGroups.filter(sg => normStockGroupKey(sg.parent) === pKey)
                         .sort((a, b) => a.name.localeCompare(b.name))
                         .forEach(sg => traverse(sg.name, level + 1));
 
-                    activeItems.filter(i => i.group === parentName)
+                    activeItems.filter(i => normStockGroupKey(i.group) === pKey)
                         .sort((a, b) => a.name.localeCompare(b.name))
                         .forEach(i => result.push({ type: 'item', ...i, level: level + 1 }));
                 }
@@ -35626,11 +35657,12 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
                 // The original code was: "subGroups.filter(sg => sg.parent === currentGroupFilter)..."
 
                 // Show sub-groups of the filtered group
-                const topSubGroups = stockGroups.filter(sg => sg.parent === currentGroupFilter).sort((a, b) => a.name.localeCompare(b.name));
+                const filterKey = normStockGroupKey(currentGroupFilter);
+                const topSubGroups = stockGroups.filter(sg => normStockGroupKey(sg.parent) === filterKey).sort((a, b) => a.name.localeCompare(b.name));
                 topSubGroups.forEach(sg => traverse(sg.name, 0));
 
                 // Show items of the filtered group
-                const topItems = activeItems.filter(i => i.group === currentGroupFilter).sort((a, b) => a.name.localeCompare(b.name));
+                const topItems = activeItems.filter(i => normStockGroupKey(i.group) === filterKey).sort((a, b) => a.name.localeCompare(b.name));
                 topItems.forEach(i => result.push({ type: 'item', ...i, level: 0 }));
             }
 
@@ -35638,8 +35670,12 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
             // Root View — named groups first, then ungrouped/Primary items at root
             rootGroupNames.sort().forEach(name => flatten(name, 0));
             // Items with no group or group='Primary' appear directly at root (not inside a 'Primary' group header)
+            const groupKeySet = new Set(Object.keys(calculatedStockData.groupsMap).map(normStockGroupKey));
             activeItems
-                .filter(i => !i.group || (i.group || '').toLowerCase() === 'primary' || !calculatedStockData.groupsMap[i.group])
+                .filter(i => {
+                    const gk = normStockGroupKey(i.group);
+                    return !gk || gk === 'primary' || !groupKeySet.has(gk);
+                })
                 .sort((a, b) => a.name.localeCompare(b.name))
                 .forEach(i => result.push({ type: 'item', ...i, level: 0 }));
         }
@@ -36311,7 +36347,7 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
                                         if (row.type === 'group') {
                                             const isExpanded = expandedGroups.has(row.name);
                                             const level = row.level || 0;
-                                            const groupDoc = (stockGroups || []).find(g => g.name === row.name);
+                                            const groupDoc = (stockGroups || []).find(g => normStockGroupKey(g.name) === normStockGroupKey(row.name));
                                             const bgShade = level === 0 ? 'bg-[#f4ece1]' : level === 1 ? 'bg-[#f7f0e6]' : 'bg-[#faf6ef]';
                                             const isPressingThis = pressingGroupName === row.name;
                                             const hInfo = getStockGroupHierarchyInfo(row.name);
@@ -36599,12 +36635,19 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
                         'addClosingQty', 'addClosingValue'
                     ];
                     const activeYesCount = allFlagKeys.filter(k => (groupForm[k] || 'Yes') !== 'No').length;
-                    const parentOptions = [
-                        'Primary',
-                        ...(stockGroups || [])
-                            .map(g => g.name)
-                            .filter(name => name && name !== editingStockGroup.name && name.toLowerCase() !== 'primary')
-                    ];
+                    const selfKey = normStockGroupKey(editingStockGroup.name);
+                    const seenParentKeys = new Set(['primary', selfKey]);
+                    const parentOptions = ['Primary'];
+                    [
+                        ...(stockGroups || []).map(g => g.name),
+                        groupForm.parent
+                    ].forEach(rawName => {
+                        const trimmed = String(rawName ?? '').trim();
+                        const k = normStockGroupKey(trimmed);
+                        if (!k || seenParentKeys.has(k)) return;
+                        seenParentKeys.add(k);
+                        parentOptions.push(trimmed);
+                    });
 
                     const setAllFlags = (val) => {
                         setGroupForm(prev => {

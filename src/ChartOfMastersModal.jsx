@@ -76,7 +76,6 @@ const ChartOfMastersModal = ({
 }) => {
     const [activeTab, setActiveTab] = useState('ITEMS');
     const [searchTerm, setSearchTerm] = useState('');
-    const [showSearch, setShowSearch] = useState(false);
     const [auditLogs, setAuditLogs] = useState({});
     const [isDetailedView, setIsDetailedView] = useState(false);
     const [expandedGroups, setExpandedGroups] = useState(new Set());
@@ -131,7 +130,7 @@ const ChartOfMastersModal = ({
         ITEMS: [
             { key: 'name', label: 'Item Name', type: 'text', required: true },
             { key: 'hscode', label: 'HS Code', type: 'text' },
-            { key: 'group', label: 'Under Group', type: 'select', options: withPrimary((stockGroups || []).map(g => g.name)) },
+            { key: 'group', label: 'Under Group', type: 'select', options: withPrimary([...(stockGroups || []).map(g => g.name), ...(products || []).map(p => p.group)]) },
             { key: 'openingStock', label: 'Opening Qty', type: 'number' },
             { key: 'openingRate', label: 'Opening Rate', type: 'number' },
             { key: 'openingBalance', label: 'Opening Value', type: 'number' }
@@ -143,7 +142,7 @@ const ChartOfMastersModal = ({
         ],
         CUSTOMERS: [
             { key: 'name', label: 'Party Name', type: 'text', required: true },
-            { key: 'group', label: 'Under Group', type: 'select', options: withPrimary((partyGroups || []).map(g => g.name)) },
+            { key: 'group', label: 'Under Group', type: 'select', options: withPrimary([...(partyGroups || []).map(g => g.name), ...(parties || []).map(p => p.group)]) },
             { key: 'openingBalance', label: 'Opening Balance', type: 'number' },
             { key: 'trn', label: 'TRN Number', type: 'text' },
             { key: 'email', label: 'Email Address', type: 'email' },
@@ -152,11 +151,11 @@ const ChartOfMastersModal = ({
         ],
         INDIRECT_EXPENSES: [
             { key: 'name', label: 'Indirect Expense Name', type: 'text', required: true },
-            { key: 'group', label: 'Under Group', type: 'select', options: withPrimary((expenseGroups || []).map(g => g.name)) }
+            { key: 'group', label: 'Under Group', type: 'select', options: withPrimary([...(expenseGroups || []).map(g => g.name), ...(expenses || []).map(e => e.group), ...(directExpenses || []).map(e => e.group)]) }
         ],
         DIRECT_EXPENSES: [
             { key: 'name', label: 'Direct Expense Name', type: 'text', required: true },
-            { key: 'group', label: 'Under Group', type: 'select', options: withPrimary((expenseGroups || []).map(g => g.name)) }
+            { key: 'group', label: 'Under Group', type: 'select', options: withPrimary([...(expenseGroups || []).map(g => g.name), ...(expenses || []).map(e => e.group), ...(directExpenses || []).map(e => e.group)]) }
         ],
         INCOME_ACCOUNTS: [
             { key: 'name', label: 'Income Account Name', type: 'text', required: true }
@@ -195,7 +194,7 @@ const ChartOfMastersModal = ({
             { key: 'symbol', label: 'Symbol', type: 'text', required: true },
             { key: 'precision', label: 'Decimal Precision', type: 'select', options: ['2', '3', '4'] }
         ]
-    }), [stockGroups, partyGroups, expenseGroups, parties]);
+    }), [stockGroups, partyGroups, expenseGroups, products, parties, expenses, directExpenses]);
 
     // Group record fields - mirrors the old Create / Alter Masters group form,
     // including every quantity/value accumulation flag, with dynamic labels for
@@ -212,7 +211,7 @@ const ChartOfMastersModal = ({
         const isSubGroup = Boolean(pStr && pStr !== 'primary');
         return [
             { key: 'name', label: 'Group Name', type: 'text', required: true },
-            { key: 'parent', label: 'Parent Group', type: 'select', options: withPrimary((stockGroups || []).map(g => g.name)) },
+            { key: 'parent', label: 'Parent Group', type: 'select', options: withPrimary([...(stockGroups || []).map(g => g.name), ...(products || []).map(p => p.group)]) },
             {
                 key: 'shouldQuantities',
                 colorKey: 'colorOpeningQty',
@@ -1040,10 +1039,12 @@ const ChartOfMastersModal = ({
     const groupedMap = useMemo(() => {
         if (!currentTab) return {};
 
+        const q = searchTerm.trim().toLowerCase();
+        const tokens = q ? q.split(/\s+/) : [];
         const filtered = currentTab.data.filter(item => {
-            const name = (item.name || '').toLowerCase();
-            const group = (item.group || item.type || '').toLowerCase();
-            return name.includes(searchTerm.toLowerCase()) || group.includes(searchTerm.toLowerCase());
+            if (tokens.length === 0) return true;
+            const hay = `${item.name || ''} ${item.group || item.type || ''} ${item.hscode || ''} ${item.trn || ''} ${item.mobile || ''} ${item.email || ''} ${item.address || ''} ${item.description || ''} ${item.symbol || ''} ${item.passportNumber || ''} ${item.idNumber || ''}`.toLowerCase();
+            return tokens.every(t => hay.includes(t));
         });
 
         const mapped = filtered.map(item => {
@@ -1079,7 +1080,8 @@ const ChartOfMastersModal = ({
 
         const uniqueBaseGroups = Array.from(new Set(baseGroups.filter(Boolean)));
         uniqueBaseGroups.forEach(gName => {
-            if (!searchTerm || gName.toLowerCase().includes(searchTerm.toLowerCase())) {
+            const gLow = gName.toLowerCase();
+            if (tokens.length === 0 || tokens.every(t => gLow.includes(t))) {
                 groups[gName] = [];
             }
         });
@@ -1089,13 +1091,14 @@ const ChartOfMastersModal = ({
             groups[item.groupName].push(item);
         });
 
-        // Sort items inside each group
+        // Sort items inside each group (respecting A→Z / Z→A toggle)
+        const dir = allMastersSort === 'asc' ? 1 : -1;
         Object.keys(groups).forEach(gName => {
-            groups[gName].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+            groups[gName].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' }) * dir);
         });
 
         return groups;
-    }, [currentTab, searchTerm, activeTab, auditLogs, invoices, payments, journalVouchers, stockJournals, stockGroups, partyGroups, expenseGroups, voucherCountIndex]);
+    }, [currentTab, searchTerm, activeTab, allMastersSort, auditLogs, invoices, payments, journalVouchers, stockJournals, stockGroups, partyGroups, expenseGroups, voucherCountIndex]);
 
     // ── LIST OF ALL MASTERS ───────────────────────────────────────────────────
     // Flattens every tab into ONE list: master name + its type + its group name.
@@ -1214,7 +1217,7 @@ const ChartOfMastersModal = ({
     const createTypeField = useMemo(() => {
         if (quickAddType === 'group') {
             if (currentTab?.groupCollection === 'stock_groups') {
-                return { key: 'parent', label: 'Parent Group', options: withPrimary((stockGroups || []).map(g => g.name)) };
+                return { key: 'parent', label: 'Parent Group', options: withPrimary([...(stockGroups || []).map(g => g.name), ...(products || []).map(p => p.group)]) };
             }
             return null;
         }
@@ -1223,11 +1226,16 @@ const ChartOfMastersModal = ({
                 return { key: 'type', label: 'Account Type', options: ['bank', 'current_asset', 'fixed_asset', 'expense', 'other'] };
             }
             if (currentTab?.groupCollection) {
-                return { key: 'group', label: 'Under Group', options: withPrimary(groupArrayFor(currentTab.groupCollection).map(g => g.name)) };
+                const itemGroups =
+                    currentTab.groupCollection === 'stock_groups' ? (products || []).map(p => p.group)
+                        : currentTab.groupCollection === 'party_groups' ? (parties || []).map(p => p.group)
+                            : currentTab.groupCollection === 'expense_groups' ? [...(expenses || []).map(e => e.group), ...(directExpenses || []).map(e => e.group)]
+                                : [];
+                return { key: 'group', label: 'Under Group', options: withPrimary([...groupArrayFor(currentTab.groupCollection).map(g => g.name), ...itemGroups]) };
             }
         }
         return null;
-    }, [quickAddType, activeTab, currentTab, stockGroups]);
+    }, [quickAddType, activeTab, currentTab, stockGroups, partyGroups, expenseGroups, products, parties, expenses, directExpenses]);
 
     const createDetailFields = useMemo(() => {
         const selectedParentVal = quickAddForm?.parent ?? quickAddTargetGroup ?? 'Primary';
@@ -1490,7 +1498,12 @@ const ChartOfMastersModal = ({
 
     if (!isOpen) return null;
 
-    const groupNamesList = Object.keys(groupedMap).sort();
+    const sortDir = allMastersSort === 'asc' ? 1 : -1;
+    const groupNamesList = Object.keys(groupedMap).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }) * sortDir);
+    const sectionFilteredCount = Object.values(groupedMap).reduce((s, arr) => s + arr.length, 0);
+    const topSearchValue = activeTab === 'ALL_MASTERS' ? allMastersSearch : searchTerm;
+    const topFilteredCount = activeTab === 'ALL_MASTERS' ? filteredAllMasters.length : sectionFilteredCount;
+    const topTotalCount = activeTab === 'ALL_MASTERS' ? allMastersList.length : (currentTab?.data?.length || 0);
 
     return (
         <div className="fixed inset-0 bg-white z-[1000] flex flex-col animate-in fade-in duration-200">
@@ -1543,36 +1556,48 @@ const ChartOfMastersModal = ({
                             List Of All Masters <span className="opacity-70">{allMastersList.length}</span>
                         </button>
 
-                        {/* Global search — searches every master's details */}
-                        <div className="flex items-center">
-                            {showSearch ? (
-                                <div className="flex items-center bg-white/15 rounded-xl overflow-hidden px-3 py-1.5 animate-in slide-in-from-right duration-200">
-                                    <Search size={14} className="text-white/60 mr-2" />
-                                    <input
-                                        type="text"
-                                        placeholder="Search all masters…"
-                                        value={allMastersSearch}
-                                        onChange={(e) => {
-                                            const v = e.target.value;
-                                            setAllMastersSearch(v);
-                                            if (activeTab !== 'ALL_MASTERS') setActiveTab('ALL_MASTERS');
-                                        }}
-                                        className="bg-transparent border-none text-white text-xs focus:outline-none placeholder-white/40 w-44"
-                                        autoFocus
-                                    />
-                                    <button onClick={() => { setShowSearch(false); setAllMastersSearch(''); }} className="ml-2 hover:bg-white/10 p-0.5 rounded text-white/80">
-                                        <X size={12} />
-                                    </button>
-                                </div>
-                            ) : (
+                        {/* Unified Power Search + Sort + Filtered Count in Top Bar */}
+                        <div className="flex items-center gap-1.5 bg-white/15 rounded-xl px-2.5 py-1 border border-white/15">
+                            <Search size={14} className="text-white/70 shrink-0" />
+                            <input
+                                type="text"
+                                placeholder={activeTab === 'ALL_MASTERS' ? 'Power filter: name, type, group, details…' : `Power filter ${currentTab?.label || 'masters'}: name, group, details…`}
+                                value={topSearchValue}
+                                onChange={(e) => {
+                                    const v = e.target.value;
+                                    if (activeTab === 'ALL_MASTERS') setAllMastersSearch(v);
+                                    else setSearchTerm(v);
+                                }}
+                                className="bg-transparent border-none text-white text-xs font-semibold focus:outline-none placeholder-white/55 w-52 sm:w-64"
+                                title="Space-separated power filter across name, type, group, TRN, mobile, email, address, HS code…"
+                            />
+                            {topSearchValue && (
                                 <button
-                                    onClick={() => setShowSearch(true)}
-                                    className="p-2 hover:bg-white/10 rounded-full transition-colors"
-                                    title="Search every master's details (name, type, group, address, TRN, mobile, HS code…)"
+                                    onClick={() => {
+                                        if (activeTab === 'ALL_MASTERS') setAllMastersSearch('');
+                                        else setSearchTerm('');
+                                    }}
+                                    className="hover:bg-white/15 p-0.5 rounded text-white/85"
+                                    title="Clear filter"
                                 >
-                                    <Search size={18} />
+                                    <X size={12} />
                                 </button>
                             )}
+                            <span className="h-4 w-px bg-white/20 mx-0.5" />
+                            <button
+                                onClick={() => setAllMastersSort(s => (s === 'asc' ? 'desc' : 'asc'))}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-black uppercase tracking-wide transition-colors shrink-0"
+                                title="Toggle A → Z / Z → A sorting"
+                            >
+                                {allMastersSort === 'asc' ? <ArrowUpAZ size={13} /> : <ArrowDownZA size={13} />}
+                                <span>{allMastersSort === 'asc' ? 'A → Z' : 'Z → A'}</span>
+                            </button>
+                            <span
+                                className="px-2 py-0.5 rounded-lg bg-white/10 text-[11px] font-black text-white/95 whitespace-nowrap tabular-nums"
+                                title="Filtered results / total records"
+                            >
+                                {topFilteredCount} / {topTotalCount}
+                            </span>
                         </div>
 
                         <button
@@ -1609,43 +1634,8 @@ const ChartOfMastersModal = ({
                         </div>
                     )}
                     {activeTab === 'ALL_MASTERS' ? (
-                        /* ── LIST OF ALL MASTERS (flat, A→Z, with power filter) ── */
+                        /* ── LIST OF ALL MASTERS (flat, A→Z, filtered from top bar) ── */
                         <div className="flex flex-col gap-3 h-full min-h-0">
-                            <div className="flex flex-col md:flex-row md:items-center gap-2">
-                                <div className="relative flex-1">
-                                    <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                                    <input
-                                        type="text"
-                                        value={allMastersSearch}
-                                        onChange={(e) => setAllMastersSearch(e.target.value)}
-                                        placeholder="POWER FILTER: master name, type or group..."
-                                        className="w-full border border-slate-200 rounded-xl pl-9 pr-9 py-2 text-sm font-semibold text-slate-800 focus:border-[#005994] outline-none"
-                                    />
-                                    {allMastersSearch && (
-                                        <button
-                                            onClick={() => setAllMastersSearch('')}
-                                            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-slate-100 text-slate-500"
-                                            title="Clear filter"
-                                        >
-                                            <X size={14} />
-                                        </button>
-                                    )}
-                                </div>
-                                <div className="flex items-center gap-2 shrink-0">
-                                    <button
-                                        onClick={() => setAllMastersSort(s => (s === 'asc' ? 'desc' : 'asc'))}
-                                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-black uppercase tracking-wide text-[#005994]"
-                                        title="Toggle A → Z / Z → A"
-                                    >
-                                        {allMastersSort === 'asc' ? <ArrowUpAZ size={14} /> : <ArrowDownZA size={14} />}
-                                        {allMastersSort === 'asc' ? 'A → Z' : 'Z → A'}
-                                    </button>
-                                    <span className="text-xs font-bold text-slate-500 whitespace-nowrap">
-                                        {filteredAllMasters.length} / {allMastersList.length}
-                                    </span>
-                                </div>
-                            </div>
-
                             {/* Type chips */}
                             <div className="flex flex-wrap gap-1.5">
                                 <button
@@ -1839,27 +1829,6 @@ const ChartOfMastersModal = ({
                         </div>
                     ) : (
                         <>
-                            {/* Per-section filter — kept alongside the global search */}
-                            <div className="flex items-center gap-2 mb-3">
-                                <div className="relative flex-1 max-w-md">
-                                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                                    <input
-                                        type="text"
-                                        value={searchTerm}
-                                        onChange={(e) => setSearchTerm(e.target.value)}
-                                        placeholder={`Filter ${currentTab?.label || 'masters'} by name or group…`}
-                                        className="w-full border border-slate-200 rounded-xl pl-9 pr-9 py-2 text-sm font-semibold text-slate-800 focus:border-[#005994] outline-none"
-                                    />
-                                    {searchTerm && (
-                                        <button onClick={() => setSearchTerm('')} className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-slate-100 text-slate-500" title="Clear filter">
-                                            <X size={14} />
-                                        </button>
-                                    )}
-                                </div>
-                                <span className="text-xs font-bold text-slate-500 whitespace-nowrap">
-                                    {Object.values(groupedMap).reduce((s, arr) => s + arr.length, 0)} records
-                                </span>
-                            </div>
                         <div className="overflow-x-auto border border-slate-100 rounded-xl">
                             <table className="w-full text-left border-collapse text-sm">
                                 <thead>
