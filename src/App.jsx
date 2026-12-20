@@ -2231,7 +2231,24 @@ const purchaseNetValue = (d, baseVal, addlExpBase) => {
 const stockMovementLineValue = (d, item) => {
     const q = Number(item?.quantity || item?.qty || 0) || 0;
     const rate = Number(item?.rate) || 0;
-    if (!d || d.type !== 'sales' || d.salesExpenseMode !== 'include') return q * rate;
+    if (!d) return q * rate;
+
+    if (d.type === 'purchase' && d.addlExpMode === 'others') {
+        const expForeign = Number(d.addlExpTotal) || 0;
+        if (expForeign > 0 && q > 0) {
+            const totalQty = (d.items || []).reduce((sum, x) => sum + (Number(x?.quantity || x?.qty || 0) || 0), 0);
+            const origRate = Number(item?.originalRate) || 0;
+            const rawTotal = Number(item?.total);
+            const lineBase = (origRate > 0)
+                ? round3(origRate * q)
+                : (Number.isFinite(rawTotal) && rawTotal !== 0 ? rawTotal : q * rate);
+            const allocated = totalQty > 0 ? round3((q / totalQty) * expForeign) : 0;
+            return round3(Math.max(0, lineBase + allocated));
+        }
+        return q * rate;
+    }
+
+    if (d.type !== 'sales' || d.salesExpenseMode !== 'include') return q * rate;
 
     const grossRateOf = (x) => {
         const orig = Number(x.originalRate) || 0;
