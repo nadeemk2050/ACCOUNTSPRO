@@ -233,46 +233,61 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
         doc.text(sellerName, margin + 2, y + 5);
 
         doc.setFont("helvetica", "normal");
-        doc.setFontSize(10);
-        const sellerAddress = toLower(seller.address || "");
-        const addrLines = sellerAddress.split('\n');
-        let addrY = y + 10;
+        doc.setFontSize(9);
+        const sellerAddress = String(seller.address || "");
+        const addrLines = sellerAddress.split('\n').filter(Boolean);
+        let addrY = y + 9.5;
         addrLines.forEach((line, idx) => {
-            if (idx < 3) {
+            if (idx < 2) {
                 const wrappedAddr = doc.splitTextToSize(line, midX - margin - 7);
                 doc.text(wrappedAddr, margin + 5, addrY);
-                addrY += 5 * (Array.isArray(wrappedAddr) ? wrappedAddr.length : 1);
+                addrY += 4 * (Array.isArray(wrappedAddr) ? wrappedAddr.length : 1);
             }
         });
 
-        doc.text(`TRN: ${seller.trn || "100350623300003"}`, margin + 5, y + 21);
-        doc.text(`E-Mail: ${seller.email || "info@asamplast.com"}`, margin + 5, y + 26);
+        doc.text(`TRN: ${seller.trn || "100350623300003"}`, margin + 5, y + 19.5);
+        if (seller.phone) {
+            doc.text(`Tel: ${seller.phone}`, margin + 5, y + 23.5);
+            doc.text(`E-Mail: ${seller.email || "info@asamplast.com"}`, margin + 5, y + 27.5);
+        } else {
+            doc.text(`E-Mail: ${seller.email || "info@asamplast.com"}`, margin + 5, y + 24.5);
+        }
 
         y += compH;
         doc.line(margin, y, midX, y);
         doc.setFont("helvetica", "bold");
         doc.text(isPurchase ? "Supplier / Party" : "Consignee", margin + 1, y + 3);
-        const consY = y + 12;
+        const consY = y + 8;
         doc.setFontSize(9);
-        doc.text(data.partyName || "CASH CUSTOMER", margin + 2, consY);
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(8);
-        doc.text(data.partyAddress || "U.A.E", margin + 2, consY + 5, { maxWidth: 90 });
-        doc.text(`TRN: ${data.partyTrn || '-'}`, margin + 2, consY + 11);
+        const rawPartyName = String(data.partyName || "").trim();
+        const hasConsignee = Boolean(rawPartyName && rawPartyName.toLowerCase() !== "unknown");
+        if (isPurchase) {
+            doc.text(rawPartyName || "CASH CUSTOMER", margin + 2, consY);
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(8);
+            doc.text(data.partyAddress || "U.A.E", margin + 2, consY + 4.5, { maxWidth: 90 });
+            doc.text(`TRN: ${data.partyTrn || '-'}`, margin + 2, consY + 12);
+        } else if (hasConsignee) {
+            doc.text(rawPartyName, margin + 2, consY);
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(8);
+            if (data.partyAddress) doc.text(data.partyAddress, margin + 2, consY + 4.5, { maxWidth: 90 });
+            if (data.partyTrn) doc.text(`TRN: ${data.partyTrn}`, margin + 2, consY + 12);
+        }
 
         y += 25;
         doc.line(margin, y, midX, y);
         doc.setFont("helvetica", "bold");
         doc.text(isPurchase ? "Buyer" : "Notify Party", margin + 1, y + 3);
-        const buyY = y + 12;
+        const buyY = y + 8;
         const notifyName = isPurchase ? (data.partyName || "CASH CUSTOMER") : (dd.notifyPartyName || data.notifyPartyName || "");
         const notifyAddr = isPurchase ? (data.partyAddress || "U.A.E") : (dd.notifyPartyAddress || data.notifyPartyAddress || "");
         doc.setFontSize(9);
         doc.text(notifyName || "-", margin + 2, buyY);
         doc.setFont("helvetica", "normal");
         doc.setFontSize(8);
-        if (notifyAddr) doc.text(notifyAddr, margin + 2, buyY + 5, { maxWidth: 90 });
-        if (isPurchase) doc.text(`TRN: ${data.partyTrn || '-'}`, margin + 2, buyY + 11);
+        if (notifyAddr) doc.text(notifyAddr, margin + 2, buyY + 4.5, { maxWidth: 90 });
+        if (isPurchase) doc.text(`TRN: ${data.partyTrn || '-'}`, margin + 2, buyY + 12);
 
         // --- RIGHT COLUMN ---
         let ry = startY;
@@ -396,10 +411,14 @@ export const generateInvoicePDF = async (data, action = 'download', existingDoc 
             margin: { left: margin },
             styles: { fontSize: rowFontSize, cellPadding: rowPadding, lineColor: 0, lineWidth: 0.1, valign: 'middle', textColor: 0, font: "helvetica" },
             headStyles: { fillColor: [240, 240, 240], fontStyle: 'bold', halign: 'center', lineWidth: 0.1, lineColor: 0 },
-            columnStyles: { 0: { cellWidth: 12, halign: 'center' }, 1: { cellWidth: 80 }, 2: { cellWidth: 25, halign: 'right' }, 3: { cellWidth: 20, halign: 'right' }, 4: { cellWidth: 15, halign: 'center' }, 5: { cellWidth: 38, halign: 'right' } },
+            columnStyles: { 0: { cellWidth: 15, halign: 'center' }, 1: { cellWidth: 77 }, 2: { cellWidth: 25, halign: 'right' }, 3: { cellWidth: 20, halign: 'right' }, 4: { cellWidth: 15, halign: 'center' }, 5: { cellWidth: 38, halign: 'right' } },
             foot: [["", "TOTAL", totalQty.toLocaleString('en-US', { minimumFractionDigits: 2 }), "", "", printedTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })]],
             footStyles: { fontStyle: 'bold', halign: 'right', fillColor: [255, 255, 255], textColor: 0, lineWidth: 0.1, lineColor: 0 },
             didParseCell: (data) => {
+                if (data.section === 'head' && data.column.index === 0) {
+                    data.cell.styles.cellPadding = { top: rowPadding, bottom: rowPadding, left: 1.5, right: 1.5 };
+                    data.cell.styles.fontSize = Math.min(rowFontSize, 8.5);
+                }
                 if (data.section === 'foot' && data.column.index === 1) data.cell.styles.halign = 'center';
                 if (data.section === 'body' && String(data.row.raw?.[1] || '').startsWith('Add: Expenses')) {
                     data.cell.styles.fontStyle = 'bold';
