@@ -7,13 +7,17 @@ import {
     setDoc as fSetDoc, deleteField, // <--- ADD THIS HERE + deleteField
     serverTimestamp, runTransaction as fRunTransaction, getDoc, orderBy, limit, getDocs, Timestamp
 } from "firebase/firestore";
-// Real Firestore SDK — bypasses Vite's rxfs.js alias for duplicate bag checks
+// Real Firestore SDK — bypasses Vite's rxfs.js alias for duplicate bag checks & company profile sync
 import {
     collection as realCollection,
     query as realQuery,
     where as realWhere,
-    getDocs as realGetDocs
+    getDocs as realGetDocs,
+    doc as realDoc,
+    getDoc as realGetDoc,
+    setDoc as realSetDoc
 } from "@firebase/firestore";
+import { db as realDb } from "./realFirebase";
 
 import {
     getDatabase, ref, set, push, update, remove, onDisconnect, onValue, serverTimestamp as rtdbTimestamp
@@ -7492,8 +7496,47 @@ export default function App() {
         } catch (e) { /* ignore */ }
         return () => { if (typeof unsub === 'function') unsub(); };
     }, [activeCompanyKey]);
-    // LIVE sync of the company document: renaming the finished package on one PC must reach
-    // every other signed-in PC immediately (and must never fall back to the default on its own).
+    // LIVE sync of the company profile (name, address, TRN, phone, email, city, country)
+    // via company_settings/company_profile inside companies_live/<companyId>/records.
+    useEffect(() => {
+        if (!activeCompanyKey) return;
+        let unsub = null;
+        try {
+            unsub = onSnapshot(doc(db, 'company_settings', 'company_profile'), (snap) => {
+                if (!snap || !snap.exists()) return;
+                const data = snap.data() || {};
+                const { id: _ignoredDocId, companyId: _ignoredCoId, userId: _ignoredUid, ...profileFields } = data;
+                if (!profileFields.name && !profileFields.address && !profileFields.trn && !profileFields.phone && !profileFields.email) return;
+                setCompanyProfile(prev => ({
+                    ...(prev || {}),
+                    ...profileFields,
+                    id: activeCompanyKey,
+                    rules: { ...(prev?.rules || {}), ...(profileFields.rules || {}) }
+                }));
+                (async () => {
+                    try {
+                        const master = await (window.getMasterDB ? window.getMasterDB() : getMasterDB());
+                        const existing = await master.companies.findOne({ selector: { id: activeCompanyKey } }).exec();
+                        if (existing) {
+                            await existing.patch({
+                                ...(profileFields.name ? { name: profileFields.name } : {}),
+                                ...(profileFields.address !== undefined ? { address: profileFields.address } : {}),
+                                ...(profileFields.trn !== undefined ? { trn: profileFields.trn } : {}),
+                                ...(profileFields.phone !== undefined ? { phone: profileFields.phone } : {}),
+                                ...(profileFields.email !== undefined ? { email: profileFields.email } : {}),
+                                ...(profileFields.city !== undefined ? { city: profileFields.city } : {}),
+                                ...(profileFields.country !== undefined ? { country: profileFields.country } : {})
+                            });
+                        }
+                    } catch (e) { /* ignore local registry patch error */ }
+                })();
+            }, () => { /* offline — keep existing companyProfile */ });
+        } catch (e) { /* ignore */ }
+        return () => { if (typeof unsub === 'function') unsub(); };
+    }, [activeCompanyKey]);
+
+    // LIVE sync of the company document: renaming/updating profile or finished package on one PC
+    // must reach every other signed-in PC immediately.
     useEffect(() => {
         if (!activeCompanyKey) return;
         let unsub = null;
@@ -7502,10 +7545,17 @@ export default function App() {
                 if (!snap || !snap.exists()) return;
                 const data = snap.data() || {};
                 const hasLabel = !!(data.rules && Object.prototype.hasOwnProperty.call(data.rules, 'packageLabel')) || !!data.packageLabel;
-                if (!hasLabel) return; // nothing saved for this company yet — keep current wording
-                syncPackageLabelForCompany(activeCompanyKey, data);
-                setCompanyProfile(prev => (prev ? { ...prev, rules: data.rules || prev.rules, packageLabel: data.packageLabel ?? prev.packageLabel } : { ...data, id: activeCompanyKey }));
-            }, () => { /* offline / permission — the local per-company cache still holds the wording */ });
+                if (hasLabel) {
+                    syncPackageLabelForCompany(activeCompanyKey, data);
+                }
+                setCompanyProfile(prev => (prev ? {
+                    ...prev,
+                    ...data,
+                    id: activeCompanyKey,
+                    rules: { ...(prev.rules || {}), ...(data.rules || {}) },
+                    packageLabel: data.packageLabel ?? prev.packageLabel
+                } : { ...data, id: activeCompanyKey }));
+            }, () => { /* offline / permission — the local per-company cache still holds the profile */ });
         } catch (e) { /* ignore */ }
         return () => { if (typeof unsub === 'function') unsub(); };
     }, [activeCompanyKey]);
@@ -7819,22 +7869,69 @@ export default function App() {
                 const master = await (window.getMasterDB ? window.getMasterDB() : getMasterDB());
                 
                 
+                let mergedProfile = null;
+
+                // 1) Try live-synced per-company settings (companies_live/<id>/records)
                 try {
-                    // Prefer fresh settings from Firestore
-                    const docSnap = await getDoc(doc(db, "companies", targetId));
-                    if (docSnap.exists()) {
-                        const cloudData = docSnap.data();
-                        setCompanyProfile(cloudData);
-                        
-                        // Sync to local RxDB so offline is updated
-                        const existing = await master.companies.findOne({ selector: { id: targetId } }).exec();
-                        if (existing) {
-                            await existing.patch({ rules: cloudData.rules || {} });
+                    const settingsSnap = await getDoc(doc(db, "company_settings", "company_profile"));
+                    if (settingsSnap.exists()) {
+                        const { id: _id, companyId: _cid, userId: _uid, ...rest } = settingsSnap.data() || {};
+                        mergedProfile = { ...rest, id: targetId };
+                    }
+                } catch (e) { /* ignore */ }
+
+                // 2) Try local rxfs companies/<targetId>
+                try {
+                    const localSnap = await getDoc(doc(db, "companies", targetId));
+                    if (localSnap.exists()) {
+                        const localData = localSnap.data() || {};
+                        const localTs = Date.parse(localData.updatedAt || '') || 0;
+                        const mergedTs = Date.parse(mergedProfile?.updatedAt || '') || 0;
+                        mergedProfile = mergedTs > localTs
+                            ? { ...localData, ...mergedProfile, id: targetId }
+                            : { ...(mergedProfile || {}), ...localData, id: targetId };
+                    }
+                } catch (e) { /* ignore */ }
+
+                // 3) Try real Firestore companies/<targetId> if online (picks up updates from other PCs immediately on startup)
+                try {
+                    if (realDb) {
+                        const cloudSnap = await realGetDoc(realDoc(realDb, "companies", targetId));
+                        if (cloudSnap.exists()) {
+                            const cloudData = cloudSnap.data() || {};
+                            const cloudTs = Date.parse(cloudData.updatedAt || '') || 0;
+                            const mergedTs = Date.parse(mergedProfile?.updatedAt || '') || 0;
+                            mergedProfile = cloudTs >= mergedTs
+                                ? { ...(mergedProfile || {}), ...cloudData, id: targetId }
+                                : { ...cloudData, ...mergedProfile, id: targetId };
                         }
-                        return;
                     }
                 } catch (e) {
-                    console.warn("Firestore fetch failed (offline?), falling back to local RxDB.", e);
+                    console.warn("Firestore fetch failed (offline?), using local RxDB.", e);
+                }
+
+                if (mergedProfile) {
+                    setCompanyProfile(mergedProfile);
+                    // Sync to local RxDB & master registry so offline & PDFs stay updated
+                    try {
+                        await fSetDoc(doc(db, "companies", targetId), mergedProfile);
+                    } catch (e) { /* ignore */ }
+                    try {
+                        const existing = await master.companies.findOne({ selector: { id: targetId } }).exec();
+                        if (existing) {
+                            await existing.patch({
+                                ...(mergedProfile.name ? { name: mergedProfile.name } : {}),
+                                ...(mergedProfile.address !== undefined ? { address: mergedProfile.address } : {}),
+                                ...(mergedProfile.trn !== undefined ? { trn: mergedProfile.trn } : {}),
+                                ...(mergedProfile.phone !== undefined ? { phone: mergedProfile.phone } : {}),
+                                ...(mergedProfile.email !== undefined ? { email: mergedProfile.email } : {}),
+                                ...(mergedProfile.city !== undefined ? { city: mergedProfile.city } : {}),
+                                ...(mergedProfile.country !== undefined ? { country: mergedProfile.country } : {}),
+                                rules: mergedProfile.rules || {}
+                            });
+                        }
+                    } catch (e) { /* ignore */ }
+                    return;
                 }
 
                 // Fallback to local RxDB
@@ -16614,9 +16711,20 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
             setLoading(true);
             const fetchProfile = async () => {
                 try {
+                    let loaded = null;
                     const docSnap = await getDoc(doc(db, "companies", dataOwnerId));
-                    if (docSnap.exists()) {
-                        setFormData(docSnap.data());
+                    if (docSnap.exists()) loaded = docSnap.data();
+                    try {
+                        const settingsSnap = await getDoc(doc(db, "company_settings", "company_profile"));
+                        if (settingsSnap.exists()) {
+                            const { id: _id, companyId: _cid, userId: _uid, ...sData } = settingsSnap.data() || {};
+                            const sTs = Date.parse(sData.updatedAt || '') || 0;
+                            const lTs = Date.parse(loaded?.updatedAt || '') || 0;
+                            if (!loaded || sTs >= lTs) loaded = { ...(loaded || {}), ...sData };
+                        }
+                    } catch (e) { /* ignore */ }
+                    if (loaded) {
+                        setFormData(loaded);
                     } else {
                         setFormData({ name: '', city: '', country: '', address: '', trn: '', email: '', phone: '' });
                     }
@@ -16847,6 +16955,7 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
 
             const data = {
                 ...formData,
+                id: dataOwnerId,
                 updatedAt: new Date().toISOString(), // Use string for function safety
                 updatedBy: user.email
             };
@@ -16862,8 +16971,18 @@ const CompanyManagerModal = ({ isOpen, onClose, onBack, zIndex, user, systemInfo
 
             if (onUpdateProfile) onUpdateProfile(data); // Immediate UI update
 
-            // Background save to Firebase (doesn't block UI if offline)
-            setDoc(doc(db, "companies", dataOwnerId), data).catch(e => console.warn("Firebase save queued/failed:", e));
+            // Save to local RxDB companies doc + live-synced company_settings/company_profile (reaches every PC via liveSync/vpsSync)
+            setDoc(doc(db, "companies", dataOwnerId), data).catch(e => console.warn("Local companies save failed:", e));
+            setDoc(
+                doc(db, "company_settings", "company_profile"),
+                { ...data, id: 'company_profile', companyId: dataOwnerId, userId: dataOwnerId }
+            ).catch(e => console.warn("Live company_profile settings save failed:", e));
+
+            // Also persist to real Firestore companies/<id> so other PCs pick it up immediately on startup/reload
+            if (realDb) {
+                realSetDoc(realDoc(realDb, "companies", dataOwnerId), data, { merge: true })
+                    .catch(e => console.warn("Cloud Firestore companies save failed:", e));
+            }
 
             // Refresh companies list so the sidebar/selector shows the new name
             const list = await listCompanies();
