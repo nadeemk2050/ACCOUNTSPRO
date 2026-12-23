@@ -145,6 +145,8 @@ export default function ImportDayBookXmlModal({
     const [rowStatus, setRowStatus] = useState({});
     const [historyList, setHistoryList] = useState([]);
     const [importResult, setImportResult] = useState(null);
+    const [rollingBackId, setRollingBackId] = useState(null);
+    const importingRef = React.useRef(false);
 
     // Large files: progress is coalesced (~5 updates/sec) instead of re-rendering per voucher.
     const rowStatusRef = React.useRef({});
@@ -368,7 +370,9 @@ export default function ImportDayBookXmlModal({
 
     /* ---------------- IMPORT ---------------- */
     const handleExecuteImport = async () => {
+        if (importingRef.current) return; // synchronous double-click guard
         if (cleanRows.length === 0) return alert('Nothing in the Ready to Import queue.');
+        importingRef.current = true;
         setIsImporting(true);
         setRowStatus({});
         try {
@@ -385,34 +389,46 @@ export default function ImportDayBookXmlModal({
             });
             setImportResult(results);
             setHistoryList(getBatchHistory());
-            setRowStatus(prev => {
-                const next = { ...prev };
-                cleanRows.forEach(r => { if (!next[r.id] || next[r.id] === 'processing') next[r.id] = 'imported'; });
-                return next;
-            });            const imported = results.reduce((s, r) => s + r.imported, 0);
+            const imported = results.reduce((s, r) => s + r.imported, 0);
+            const skippedDupes = results.reduce((s, r) => s + (r.skippedDuplicates || 0), 0);
+            // Clear the ready queue immediately after import finishes so clicking again cannot re-import the same batch!
+            setCleanRows([]);
             if (showToast) {
                 showToast({
                     type: imported > 0 ? 'success' : 'warning',
-                    title: 'Day Book Import Finished',
-                    message: `${imported} voucher(s) posted across ${results.filter(r => r.imported > 0).length} module(s).`
+                    title: imported > 0 ? 'Day Book Import Finished' : 'All Vouchers Already Imported',
+                    message: skippedDupes > 0
+                        ? `${imported} voucher(s) posted · ${skippedDupes} duplicate(s) skipped (already in database).`
+                        : `${imported} voucher(s) posted across ${results.filter(r => r.imported > 0).length} module(s).`
                 });
             }
         } catch (err) {
             console.error('[DayBook] Import error:', err);
             alert(`Day Book import failed: ${err.message}`);
         } finally {
+            importingRef.current = false;
             setIsImporting(false);
         }
     };
 
     const handleRollback = async (batchId) => {
+        if (rollingBackId) return;
         if (!confirm(`Rollback batch ${batchId}? All vouchers imported in that batch will be deleted.`)) return;
+        setRollingBackId(batchId);
         try {
             const res = await rollbackBatchImport(batchId, { user, dataOwnerId, effectiveName });
             setHistoryList(getBatchHistory());
-            if (showToast) showToast({ type: 'success', title: 'Batch Reversed', message: `${res.deletedCount} voucher(s) deleted.` });
+            if (showToast) {
+                showToast({
+                    type: 'success',
+                    title: 'Batch Reversed',
+                    message: `${res.deletedCount} voucher(s) permanently deleted.`
+                });
+            }
         } catch (err) {
             alert(`Rollback failed: ${err.message}`);
+        } finally {
+            setRollingBackId(null);
         }
     };
 
@@ -840,6 +856,7 @@ export default function ImportDayBookXmlModal({
                                             </td>
                                             <td className="py-2 px-3">
                                                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${rowStatus[row.id] === 'imported' ? 'bg-emerald-500/15 text-emerald-300'
+                                                    : rowStatus[row.id] === 'duplicate' ? 'bg-amber-500/15 text-amber-300'
                                                     : rowStatus[row.id] === 'error' ? 'bg-rose-500/15 text-rose-300'
                                                         : rowStatus[row.id] === 'processing' ? 'bg-amber-500/15 text-amber-300'
                                                             : 'bg-white/5 text-slate-400'}`}>
@@ -874,6 +891,9 @@ export default function ImportDayBookXmlModal({
                                     {importResult.map(r => (
                                         <span key={r.kind} className="px-2.5 py-1 rounded-lg bg-black/30 border border-white/10 text-[11px] text-slate-300">
                                             {r.label}: <b className="text-emerald-300">{r.imported}</b>
+                                            {r.skippedDuplicates > 0 && (
+                                                <span className="text-amber-300"> · {r.skippedDuplicates} duplicate skipped</span>
+                                            )}
                                             {r.verified !== null && r.verified !== undefined && (
                                                 <span className={r.verified >= r.imported ? 'text-emerald-400' : 'text-rose-400'}>
                                                     {' '}· in DB {r.verified}
@@ -883,7 +903,7 @@ export default function ImportDayBookXmlModal({
                                         </span>
                                     ))}
                                 </div>
-                                {importResult.some(r => (r.verified || 0) === 0) && (
+                                {importResult.some(r => r.imported > 0 && (r.verified || 0) === 0) && (
                                     <div className="text-[11px] text-rose-300 flex items-start gap-2 pt-1">
                                         <AlertTriangle size={13} className="mt-0.5 shrink-0" />
                                         A module reported 0 documents after writing — the voucher was not stored. Please report this batch ID.
@@ -920,12 +940,20 @@ export default function ImportDayBookXmlModal({
                                 </div>
                                 <div className="flex items-center gap-3">
                                     <span className="text-sm font-mono text-emerald-300">{currencySymbol} {(h.totalAmount || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</span>
-                                    <button
-                                        onClick={() => handleRollback(h.batchImportId)}
-                                        className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-bold"
-                                    >
-                                        Rollback
-                                    </button>
+                                    {h.status === 'ROLLED_BACK' ? (
+                                        <span className="px-3 py-1.5 rounded-lg bg-white/5 text-slate-400 border border-white/10 text-xs font-bold">
+                                            Rolled Back
+                                        </span>
+                                    ) : (
+                                        <button
+                                            onClick={() => handleRollback(h.batchImportId)}
+                                            disabled={rollingBackId === h.batchImportId}
+                                            className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 text-rose-300 border border-rose-500/30 text-xs font-bold flex items-center gap-1.5"
+                                        >
+                                            {rollingBackId === h.batchImportId && <RefreshCw size={12} className="animate-spin" />}
+                                            {rollingBackId === h.batchImportId ? 'Rolling back…' : 'Rollback'}
+                                        </button>
+                                    )}
                                 </div>
                             </div>
                         ))}

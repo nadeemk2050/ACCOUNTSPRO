@@ -121,6 +121,7 @@ export default function ImportMastersXmlModal({
     user,
     dataOwnerId,
     effectiveName = 'Admin',
+    currencySymbol = 'AED',
     showToast
 }) {
     const isStock = mode === 'stock';
@@ -144,7 +145,9 @@ export default function ImportMastersXmlModal({
         setParsed(null);
         try {
             const text = await readXmlFileText(file);
-            const p = isStock ? parseStockMastersXml(text) : parseLedgerMastersXml(text);
+            const p = isStock
+                ? parseStockMastersXml(text, { baseCurrencySymbol: currencySymbol })
+                : parseLedgerMastersXml(text, { baseCurrencySymbol: currencySymbol });
             setParsed(p);
             if (showToast) {
                 showToast({
@@ -249,7 +252,7 @@ export default function ImportMastersXmlModal({
                     <p className="text-xs text-slate-400 max-w-2xl mt-1">
                         {isStock
                             ? 'Reads every <STOCKGROUP> and <STOCKITEM> master: groups are created first (with their parent), then each item with its group, base unit and opening quantity / rate / value. Existing names are skipped (match ignores case and spaces).'
-                            : 'Reads every <GROUP> and <LEDGER> master. Groups are created first (Customer / Supplier Groups and Expense Groups), then each ledger is attached to its Tally sub-group. Classification follows the PRIMARY group ancestry — Sundry Debtors → Customers, Sundry Creditors → Suppliers, Cash-in-Hand / Bank → Accounts, Direct/Indirect Expenses → Expenses, Sales/Income → Income, Capital → Capital, Assets → Fixed Assets. Existing names are skipped.'}
+                            : 'Reads every <GROUP> and <LEDGER> master along with opening balances (including foreign currency opening balances). Groups are created first, then each ledger is attached to its Tally sub-group and saved with its opening balance (Dr positive, Cr negative). Existing names are skipped.'}
                     </p>
                     <button
                         onClick={() => setShowHelp(v => !v)}
@@ -294,7 +297,7 @@ export default function ImportMastersXmlModal({
                         <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="flex items-center gap-2 text-sm font-bold">
                                 <CheckCircle2 size={16} className="text-emerald-400" />
-                                {parsed.total} record(s) found — <span className="text-cyan-300">{groupCount} group(s)</span> + <span className="text-emerald-300">{entryCount} {isStock ? 'item(s)' : 'ledger(s)'}</span>{isStock && parsed.unitCount ? <span className="text-slate-400"> · {parsed.unitCount} unit(s)</span> : null}
+                                {parsed.total} record(s) found — <span className="text-cyan-300">{groupCount} group(s)</span> + <span className="text-emerald-300">{entryCount} {isStock ? 'item(s)' : 'ledger(s)'}</span>{isStock && parsed.unitCount ? <span className="text-slate-400"> · {parsed.unitCount} unit(s)</span> : null}{parsed.openingBalanceCount > 0 ? <span className="text-amber-300"> · {parsed.openingBalanceCount} with opening {isStock ? 'stock' : 'balance'}{parsed.foreignOpeningCount > 0 ? ` (${parsed.foreignOpeningCount} foreign currency)` : ''}</span> : null}
                             </div>
                             <button
                                 onClick={handleImport}
@@ -328,17 +331,23 @@ export default function ImportMastersXmlModal({
                                         <th className="py-2 px-3">Type</th>
                                         <th className="py-2 px-3">Name</th>
                                         <th className="py-2 px-3">{isStock ? 'Group' : 'Tally Group'}</th>
-                                        <th className="py-2 px-3">{isStock ? 'Unit / Opening' : 'Maps To'}</th>
+                                        <th className="py-2 px-3">{isStock ? 'Unit / Opening Qty' : 'Maps To'}</th>
+                                        <th className="py-2 px-3 text-right">{isStock ? 'Opening Value' : 'Opening Balance'}</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-white/5">
                                     {rows.map((m, i) => {
                                         const isGroup = String(m.kind || '').endsWith('_group');
+                                        const isUnit = m.kind === 'unit';
+                                        const ob = Number(isStock ? m.openingValue : m.openingBalance) || 0;
+                                        const obFx = Number(m.openingBalanceForeign) || 0;
+                                        const drCr = (v) => v > 0 ? 'Dr' : 'Cr';
+                                        const ccy = m.openingBalanceCurrency || m.currency || currencySymbol;
                                         return (
                                             <tr key={`${m.name}-${i}`} className={isGroup ? 'bg-cyan-500/5 hover:bg-cyan-500/10' : 'hover:bg-white/[0.03]'}>
                                                 <td className="py-1.5 px-3">
                                                     <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${isGroup ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30' : 'bg-white/5 text-slate-400 border border-white/10'}`}>
-                                                        {isGroup ? 'GROUP' : (isStock ? 'ITEM' : 'LEDGER')}
+                                                        {isGroup ? 'GROUP' : (isUnit ? 'UNIT' : (isStock ? 'ITEM' : 'LEDGER'))}
                                                     </span>
                                                 </td>
                                                 <td className="py-1.5 px-3 font-semibold text-white">{m.name}</td>
@@ -346,9 +355,29 @@ export default function ImportMastersXmlModal({
                                                 <td className="py-1.5 px-3 text-slate-300">
                                                     {isGroup
                                                         ? (COLLECTION_LABEL[m.collection] || m.collection)
-                                                        : isStock
-                                                            ? `${m.unit || '—'} · ${m.openingQty || 0}`
-                                                            : (COLLECTION_LABEL[m.collection] || m.collection)}
+                                                        : isUnit
+                                                            ? 'Unit of Measure'
+                                                            : isStock
+                                                                ? `${m.unit || '—'} · ${m.openingQty || 0}${m.openingRate ? ` @ ${m.openingRate}` : ''}`
+                                                                : (COLLECTION_LABEL[m.collection] || m.collection)}
+                                                </td>
+                                                <td className="py-1.5 px-3 text-right font-mono whitespace-nowrap">
+                                                    {isGroup || isUnit || (ob === 0 && obFx === 0) ? (
+                                                        <span className="text-slate-600">—</span>
+                                                    ) : m.isForeignOpening ? (
+                                                        <span className="text-amber-300">
+                                                            {ccy} {Math.abs(obFx).toFixed(2)}{!isStock ? ` ${drCr(obFx)}` : ''}
+                                                            {m.baseCurrency && ob !== obFx && (
+                                                                <span className="text-[10px] text-slate-400 ml-1">
+                                                                    ({m.baseCurrency} {Math.abs(ob).toFixed(2)})
+                                                                </span>
+                                                            )}
+                                                        </span>
+                                                    ) : (
+                                                        <span className={isStock || ob > 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                                                            {ccy} {Math.abs(ob).toFixed(2)}{!isStock ? ` ${drCr(ob)}` : ''}
+                                                        </span>
+                                                    )}
                                                 </td>
                                             </tr>
                                         );

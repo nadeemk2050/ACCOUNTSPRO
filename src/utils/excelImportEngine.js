@@ -1317,11 +1317,35 @@ async function runBatchImport(rowsToImport, context = {}) {
         || findIdIn(lookups.capitalAccounts, name)
         || findIdIn(lookups.assetAccounts, name);
 
+    // Build existing-voucher signature set from DB so already-imported vouchers can NEVER be imported twice.
+    const existingCol = voucherType === 'journal' ? 'journal_vouchers' : 'payments';
+    const existingKeys = new Set();
+    try {
+        const existingSnap = await getDocs(collection(db, existingCol));
+        existingSnap.docs.forEach(d => {
+            const x = d.data() || {};
+            if (x.deleted || x.isDeleted || x.status === 'deleted') return;
+            const ref = String(x.refNo || '').trim().toLowerCase();
+            if (!ref) return;
+            const dt = String(x.date || '').trim();
+            const tp = String(x.type || voucherType).trim().toLowerCase();
+            existingKeys.add(`${ref}|${dt}|${tp}`);
+        });
+    } catch (e) { /* offline / read error */ }
+
+    const makeRowKey = (r) => {
+        const ref = String(r.vchNo || '').trim().toLowerCase();
+        if (!ref) return '';
+        return `${ref}|${String(r.date || '').trim()}|${voucherType}`;
+    };
+
     const batchImportId = `BATCH_IMP_${new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 14)}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
     const timestampISO = new Date().toISOString();
 
     const BATCH_CHUNK_SIZE = 400; // safe under 500 limit
     let totalImported = 0;
+    let skippedDuplicates = 0;
+    let totalAmountImported = 0;
     const balanceDiffs = new Map(); // path -> netChange
 
     const trackChange = (ref, amount, deltaType, category) => {
@@ -1377,8 +1401,18 @@ async function runBatchImport(rowsToImport, context = {}) {
         }
         if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'processing', i, rowsToImport.length));
         const batch = writeBatch(db);
+        const committedRows = [];
 
         for (const row of chunk) {
+            const rk = makeRowKey(row);
+            if (rk && existingKeys.has(rk)) {
+                skippedDuplicates++;
+                if (reportStatus) reportStatus(row.id, 'duplicate', i, rowsToImport.length);
+                continue;
+            }
+            if (rk) existingKeys.add(rk);
+            committedRows.push(row);
+
             if (voucherType === 'journal' || row.vchType === 'Journal') {
                 const docRef = doc(collection(db, 'journal_vouchers'));
                 const drRows = (row.resolvedDrRows || row.drRows || []).map(r => ({
@@ -1444,6 +1478,7 @@ async function runBatchImport(rowsToImport, context = {}) {
                 });
 
                 totalImported++;
+                totalAmountImported += Number(row.amount) || 0;
                 continue;
             }
 
@@ -1513,13 +1548,16 @@ async function runBatchImport(rowsToImport, context = {}) {
             });
 
             totalImported++;
+            totalAmountImported += Number(row.amount) || 0;
         }
+
+        if (committedRows.length === 0) continue;
 
         try {
             await batch.commit();
-            if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'imported', i, rowsToImport.length));
+            if (reportStatus) committedRows.forEach(r => reportStatus(r.id, 'imported', i, rowsToImport.length));
         } catch (chunkErr) {
-            if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'error', i, rowsToImport.length));
+            if (reportStatus) committedRows.forEach(r => reportStatus(r.id, 'error', i, rowsToImport.length));
             throw chunkErr;
         }
     }
@@ -1538,121 +1576,104 @@ async function runBatchImport(rowsToImport, context = {}) {
         }
     }
 
-    // Create Audit Log Entry
-    const auditLogRef = doc(collection(db, 'audit_logs'));
-    const auditBatch = writeBatch(db);
-    auditBatch.set(auditLogRef, {
-        date: serverTimestamp(),
-        ownerId: targetUid,
-        userId: targetUid,
-        userName: effectiveName,
-        action: 'IMPORTED',
-        docType: voucherType === 'journal' ? 'Journal Voucher' : (voucherType === 'in' ? 'Receipt Voucher' : 'Payment Voucher'),
-        refNo: batchImportId,
-        amount: rowsToImport.reduce((sum, r) => sum + (r.amount || 0), 0),
-        description: `Imported ${totalImported} voucher(s) from ${context.docLabel || 'Excel'} (Batch: ${batchImportId})`,
-        batchImportId,
-        voucherCount: totalImported
-    });
-    await auditBatch.commit();
+    if (totalImported > 0) {
+        // Create Audit Log Entry
+        const auditLogRef = doc(collection(db, 'audit_logs'));
+        const auditBatch = writeBatch(db);
+        auditBatch.set(auditLogRef, {
+            date: serverTimestamp(),
+            ownerId: targetUid,
+            userId: targetUid,
+            userName: effectiveName,
+            action: 'IMPORTED',
+            docType: voucherType === 'journal' ? 'Journal Voucher' : (voucherType === 'in' ? 'Receipt Voucher' : 'Payment Voucher'),
+            refNo: batchImportId,
+            amount: totalAmountImported,
+            description: `Imported ${totalImported} voucher(s) from ${context.docLabel || 'Excel'} (Batch: ${batchImportId})`,
+            batchImportId,
+            voucherCount: totalImported
+        });
+        await auditBatch.commit();
 
-    // Log to local storage batch history
-    addBatchHistoryEntry({
-        batchImportId,
-        timestamp: timestampISO,
-        count: totalImported,
-        totalAmount: rowsToImport.reduce((sum, r) => sum + (r.amount || 0), 0),
-        user: effectiveName,
-        voucherType: voucherType === 'journal' ? 'journal' : (voucherType === 'in' ? 'receipt' : 'payment'),
-        docLabel: context.docLabel || 'Voucher',
-        status: 'COMPLETED'
-    });
+        // Log to local storage batch history
+        addBatchHistoryEntry({
+            batchImportId,
+            timestamp: timestampISO,
+            count: totalImported,
+            totalAmount: totalAmountImported,
+            user: effectiveName,
+            voucherType: voucherType === 'journal' ? 'journal' : (voucherType === 'in' ? 'receipt' : 'payment'),
+            docLabel: context.docLabel || 'Voucher',
+            status: 'COMPLETED'
+        });
+    }
 
     return {
-        batchImportId,
+        batchImportId: totalImported > 0 ? batchImportId : null,
         totalImported,
+        skippedDuplicates,
         cancelledCount,
         timestamp: timestampISO
     };
 }
 
 /**
- * Rolls back an entire import batch (Rule 7)
+ * Rolls back an entire import batch (Rule 7).
+ * Scans ALL voucher and master collections (never stops after the first match) and
+ * queries by batchImportId so docs are always found even if userId/ownerId differed.
  */
 export async function rollbackBatchImport(batchImportId, context) {
     const { user, dataOwnerId, effectiveName } = context;
     const targetUid = dataOwnerId || user?.uid;
     if (!targetUid || !batchImportId) throw new Error('Invalid rollback parameters');
 
-    // 1. Fetch all vouchers with this batchImportId (check payments or journal_vouchers)
-    let snap = await getDocs(query(
-        collection(db, 'payments'),
-        where('userId', '==', targetUid),
-        where('batchImportId', '==', batchImportId)
-    ));
-    let colName = 'payments';
+    const allCollections = [
+        'payments', 'journal_vouchers', 'invoices', 'stock_journals',
+        'party_groups', 'expense_groups', 'stock_groups', 'units',
+        'parties', 'accounts', 'expenses', 'direct_expenses',
+        'income_accounts', 'capital_accounts', 'asset_accounts',
+        'products', 'tax_rates'
+    ];
 
-    if (snap.empty) {
-        snap = await getDocs(query(
-            collection(db, 'journal_vouchers'),
-            where('userId', '==', targetUid),
-            where('batchImportId', '==', batchImportId)
-        ));
-        colName = 'journal_vouchers';
-    }
+    const docsToDelete = [];
+    const matchedCollections = [];
 
-    if (snap.empty) {
-        snap = await getDocs(query(
-            collection(db, 'invoices'),
-            where('userId', '==', targetUid),
-            where('batchImportId', '==', batchImportId)
-        ));
-        colName = 'invoices';
-    }
-
-    if (snap.empty) {
-        snap = await getDocs(query(
-            collection(db, 'stock_journals'),
-            where('userId', '==', targetUid),
-            where('batchImportId', '==', batchImportId)
-        ));
-        colName = 'stock_journals';
-    }
-
-    if (snap.empty) {
-        // Master imports (groups / ledgers / items) are tagged the same way
-        const masterCollections = [
-            'party_groups', 'expense_groups', 'stock_groups',
-            'parties', 'accounts', 'expenses', 'direct_expenses',
-            'income_accounts', 'capital_accounts', 'asset_accounts',
-            'products', 'tax_rates'
-        ];
-        for (const col of masterCollections) {
+    for (const col of allCollections) {
+        try {
             const s = await getDocs(query(
                 collection(db, col),
-                where('userId', '==', targetUid),
                 where('batchImportId', '==', batchImportId)
             ));
-            if (!s.empty) { snap = s; colName = col; break; }
+            if (!s.empty) {
+                matchedCollections.push(`${col} (${s.size})`);
+                s.docs.forEach(d => docsToDelete.push(d));
+            }
+        } catch (e) {
+            console.warn(`[Rollback] Failed querying ${col}:`, e?.message || e);
         }
     }
 
-    if (snap.empty) {
+    if (docsToDelete.length === 0) {
         throw new Error(`No vouchers found for Batch ID: ${batchImportId}`);
     }
 
-    // 2. Delete in batches of 400
-    const docsToDelete = snap.docs;
-    const CHUNK_SIZE = 400;
-
-    for (let i = 0; i < docsToDelete.length; i += CHUNK_SIZE) {
-        const chunk = docsToDelete.slice(i, i + CHUNK_SIZE);
-        const batch = writeBatch(db);
-        chunk.forEach(d => batch.delete(d.ref));
-        await batch.commit();
+    // Delete every matched doc using direct deleteDoc (resilient to per-doc conflicts)
+    let deletedCount = 0;
+    const errors = [];
+    for (const d of docsToDelete) {
+        try {
+            await deleteDoc(d.ref);
+            deletedCount++;
+        } catch (e) {
+            errors.push(`${d.ref?.path}: ${e?.message || e}`);
+        }
     }
 
-    // 3. Log Rollback in Audit Log
+    if (deletedCount === 0 && errors.length > 0) {
+        throw new Error(`Rollback failed to delete vouchers: ${errors[0]}`);
+    }
+
+    // Log Rollback in Audit Log
     const auditLogRef = doc(collection(db, 'audit_logs'));
     const auditBatch = writeBatch(db);
     auditBatch.set(auditLogRef, {
@@ -1663,18 +1684,20 @@ export async function rollbackBatchImport(batchImportId, context) {
         action: 'ROLLED_BACK',
         docType: 'Imported',
         refNo: batchImportId,
-        description: `Rolled back Excel Import Batch: ${batchImportId} (${docsToDelete.length} vouchers deleted)`,
+        description: `Rolled back Import Batch: ${batchImportId} (${deletedCount} records deleted from ${matchedCollections.join(', ')})`,
         batchImportId,
-        voucherCount: docsToDelete.length
+        voucherCount: deletedCount
     });
     await auditBatch.commit();
 
-    // 4. Update status in local storage history
+    // Update status in local storage history
     updateBatchHistoryStatus(batchImportId, 'ROLLED_BACK');
 
     return {
         batchImportId,
-        deletedCount: docsToDelete.length
+        deletedCount,
+        collections: matchedCollections,
+        errors: errors.length
     };
 }
 
@@ -2252,10 +2275,24 @@ async function runStockJournalImport(rowsToImport, context = {}) {
         return hit?.id || '';
     };
 
+    // Duplicate protection: load existing stock_journals by (refNo|date)
+    const existingKeys = new Set();
+    try {
+        const existingSnap = await getDocs(collection(db, 'stock_journals'));
+        existingSnap.docs.forEach(d => {
+            const x = d.data() || {};
+            if (x.deleted || x.isDeleted || x.status === 'deleted') return;
+            const ref = String(x.refNo || '').trim().toLowerCase();
+            if (!ref) return;
+            existingKeys.add(`${ref}|${String(x.date || '').trim()}`);
+        });
+    } catch (e) { /* offline / read error */ }
+
     const batchImportId = `BATCH_SJ_${new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 14)}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
     const timestampISO = new Date().toISOString();
     const BATCH_CHUNK_SIZE = 400;
     let totalImported = 0;
+    let skippedDuplicates = 0;
     let totalValue = 0;
 
     const CHUNK = Math.min(BATCH_CHUNK_SIZE, Math.max(1, Number(chunkSize) || 1));
@@ -2290,8 +2327,18 @@ async function runStockJournalImport(rowsToImport, context = {}) {
         }
         if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'processing', i, rowsToImport.length));
         const batch = writeBatch(db);
+        const committedRows = [];
 
         for (const row of chunk) {
+            const rk = row.vchNo ? `${String(row.vchNo).trim().toLowerCase()}|${String(row.date || '').trim()}` : '';
+            if (rk && existingKeys.has(rk)) {
+                skippedDuplicates++;
+                if (reportStatus) reportStatus(row.id, 'duplicate', i, rowsToImport.length);
+                continue;
+            }
+            if (rk) existingKeys.add(rk);
+            committedRows.push(row);
+
             const lines = row.resolvedItems || row.items || [];
             const toEntry = (it, extra = {}) => ({
                 productId: it.productId || it.matchedMaster?.id || findProductId(it.itemName),
@@ -2351,43 +2398,47 @@ async function runStockJournalImport(rowsToImport, context = {}) {
             totalValue += producedTotal;
         }
 
+        if (committedRows.length === 0) continue;
+
         try {
             await batch.commit();
-            if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'imported', i, rowsToImport.length));
+            if (reportStatus) committedRows.forEach(r => reportStatus(r.id, 'imported', i, rowsToImport.length));
         } catch (chunkErr) {
-            if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'error', i, rowsToImport.length));
+            if (reportStatus) committedRows.forEach(r => reportStatus(r.id, 'error', i, rowsToImport.length));
             throw chunkErr;
         }
     }
 
-    const auditBatch = writeBatch(db);
-    auditBatch.set(doc(collection(db, 'audit_logs')), {
-        date: serverTimestamp(),
-        ownerId: targetUid,
-        userId: targetUid,
-        userName: effectiveName,
-        action: 'IMPORTED',
-        docType: 'Stock Journal',
-        refNo: batchImportId,
-        amount: totalValue,
-        description: `Imported ${totalImported} stock journal voucher(s) from ${context.docLabel || 'Excel/XML'} (Batch: ${batchImportId})`,
-        batchImportId,
-        voucherCount: totalImported
-    });
-    await auditBatch.commit();
+    if (totalImported > 0) {
+        const auditBatch = writeBatch(db);
+        auditBatch.set(doc(collection(db, 'audit_logs')), {
+            date: serverTimestamp(),
+            ownerId: targetUid,
+            userId: targetUid,
+            userName: effectiveName,
+            action: 'IMPORTED',
+            docType: 'Stock Journal',
+            refNo: batchImportId,
+            amount: totalValue,
+            description: `Imported ${totalImported} stock journal voucher(s) from ${context.docLabel || 'Excel/XML'} (Batch: ${batchImportId})`,
+            batchImportId,
+            voucherCount: totalImported
+        });
+        await auditBatch.commit();
 
-    addBatchHistoryEntry({
-        batchImportId,
-        timestamp: timestampISO,
-        count: totalImported,
-        totalAmount: totalValue,
-        user: effectiveName,
-        voucherType: 'stock_journal',
-        docLabel: 'Stock Journal',
-        status: 'COMPLETED'
-    });
+        addBatchHistoryEntry({
+            batchImportId,
+            timestamp: timestampISO,
+            count: totalImported,
+            totalAmount: totalValue,
+            user: effectiveName,
+            voucherType: 'stock_journal',
+            docLabel: 'Stock Journal',
+            status: 'COMPLETED'
+        });
+    }
 
-    return { batchImportId, totalImported, totalValue, cancelledCount, timestamp: timestampISO };
+    return { batchImportId: totalImported > 0 ? batchImportId : null, totalImported, skippedDuplicates, totalValue, cancelledCount, timestamp: timestampISO };
 }
 
 export function parsePurchaseXMLFile(xmlText, options = {}) {
@@ -2921,10 +2972,25 @@ async function runPurchaseImport(rowsToImport, context = {}) {
 
     const isSales = context.voucherType === 'sales';
     const docType = isSales ? 'sales' : 'purchase';
+
+    // Duplicate protection: load existing invoices by (refNo|date|type)
+    const existingKeys = new Set();
+    try {
+        const existingSnap = await getDocs(collection(db, 'invoices'));
+        existingSnap.docs.forEach(d => {
+            const x = d.data() || {};
+            if (x.deleted || x.isDeleted || x.status === 'deleted') return;
+            const ref = String(x.refNo || '').trim().toLowerCase();
+            if (!ref) return;
+            existingKeys.add(`${ref}|${String(x.date || '').trim()}|${String(x.type || '').trim().toLowerCase()}`);
+        });
+    } catch (e) { /* offline / read error */ }
+
     const batchImportId = `BATCH_${isSales ? 'SAL' : 'PUR'}_${new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 14)}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
     const timestampISO = new Date().toISOString();
     const BATCH_CHUNK_SIZE = 400;
     let totalImported = 0;
+    let skippedDuplicates = 0;
     let totalValue = 0;
 
     // chunkSize = 1 gives true one-by-one progress in the UI
@@ -2960,8 +3026,18 @@ async function runPurchaseImport(rowsToImport, context = {}) {
         }
         if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'processing', i, rowsToImport.length));
         const batch = writeBatch(db);
+        const committedRows = [];
 
         for (const row of chunk) {
+            const rk = row.vchNo ? `${String(row.vchNo).trim().toLowerCase()}|${String(row.date || '').trim()}|${docType}` : '';
+            if (rk && existingKeys.has(rk)) {
+                skippedDuplicates++;
+                if (reportStatus) reportStatus(row.id, 'duplicate', i, rowsToImport.length);
+                continue;
+            }
+            if (rk) existingKeys.add(rk);
+            committedRows.push(row);
+
             const items = (row.resolvedItems || row.items || []).map(it => {
                 const qty = Number(it.qty) || 0;
                 const rate = Number(it.rate) || 0;
@@ -3036,44 +3112,48 @@ async function runPurchaseImport(rowsToImport, context = {}) {
             totalValue += grand;
         }
 
+        if (committedRows.length === 0) continue;
+
         try {
             await batch.commit();
-            if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'imported', i, rowsToImport.length));
+            if (reportStatus) committedRows.forEach(r => reportStatus(r.id, 'imported', i, rowsToImport.length));
         } catch (chunkErr) {
-            if (reportStatus) chunk.forEach(r => reportStatus(r.id, 'error', i, rowsToImport.length));
+            if (reportStatus) committedRows.forEach(r => reportStatus(r.id, 'error', i, rowsToImport.length));
             throw chunkErr;
         }
     }
 
-    // Audit log
-    const auditBatch = writeBatch(db);
-    auditBatch.set(doc(collection(db, 'audit_logs')), {
-        date: serverTimestamp(),
-        ownerId: targetUid,
-        userId: targetUid,
-        userName: effectiveName,
-        action: 'IMPORTED',
-        docType: isSales ? 'Sales Invoice' : 'Purchase Invoice',
-        refNo: batchImportId,
-        amount: totalValue,
-        description: `Imported ${totalImported} ${docType} vouchers from ${context.docLabel || 'Excel/XML'} (Batch: ${batchImportId})`,
-        batchImportId,
-        voucherCount: totalImported
-    });
-    await auditBatch.commit();
+    if (totalImported > 0) {
+        // Audit log
+        const auditBatch = writeBatch(db);
+        auditBatch.set(doc(collection(db, 'audit_logs')), {
+            date: serverTimestamp(),
+            ownerId: targetUid,
+            userId: targetUid,
+            userName: effectiveName,
+            action: 'IMPORTED',
+            docType: isSales ? 'Sales Invoice' : 'Purchase Invoice',
+            refNo: batchImportId,
+            amount: totalValue,
+            description: `Imported ${totalImported} ${docType} vouchers from ${context.docLabel || 'Excel/XML'} (Batch: ${batchImportId})`,
+            batchImportId,
+            voucherCount: totalImported
+        });
+        await auditBatch.commit();
 
-    addBatchHistoryEntry({
-        batchImportId,
-        timestamp: timestampISO,
-        count: totalImported,
-        totalAmount: totalValue,
-        user: effectiveName,
-        voucherType: docType,
-        docLabel: isSales ? 'Sales' : 'Purchase',
-        status: 'COMPLETED'
-    });
+        addBatchHistoryEntry({
+            batchImportId,
+            timestamp: timestampISO,
+            count: totalImported,
+            totalAmount: totalValue,
+            user: effectiveName,
+            voucherType: docType,
+            docLabel: isSales ? 'Sales' : 'Purchase',
+            status: 'COMPLETED'
+        });
+    }
 
-    return { batchImportId, totalImported, totalValue, cancelledCount, timestamp: timestampISO };
+    return { batchImportId: totalImported > 0 ? batchImportId : null, totalImported, skippedDuplicates, totalValue, cancelledCount, timestamp: timestampISO };
 }
 
 /**
@@ -3276,6 +3356,7 @@ async function runDayBookRows(byKind, context = {}) {
             kind,
             label: DAYBOOK_LABELS[kind],
             imported: res.totalImported || 0,
+            skippedDuplicates: res.skippedDuplicates || 0,
             verified,
             collectionName,
             batchImportId: res.batchImportId || null
@@ -3496,7 +3577,60 @@ function classifyByGroupTree(parentName, groupMap) {
     return null;
 }
 
-export function parseLedgerMastersXml(xmlText) {
+/** Reads every <CURRENCY> node into a map keyed by uppercase currency code. */
+function readTallyCurrencies(doc) {
+    const map = new Map();
+    const nodes = Array.from(doc.getElementsByTagName('CURRENCY'));
+    nodes.forEach(n => {
+        const rawName = (n.getAttribute('NAME') || readXmlTag(n, 'ORIGINALNAME') || readXmlTag(n, 'NAME') || '').trim();
+        const iso = readXmlTag(n, 'ISOCURRENCYCODE') || '';
+        const code = (rawName || iso).trim().toUpperCase();
+        if (!code) return;
+
+        // Extract the latest exchange rate from DAILY*RATES.LIST if present.
+        let latestDate = '';
+        let latestRate = 0;
+        let baseCurrency = '';
+        const rateLists = [
+            ...Array.from(n.getElementsByTagName('DAILYBUYINGRATES.LIST')),
+            ...Array.from(n.getElementsByTagName('DAILYSELLINGRATES.LIST')),
+            ...Array.from(n.getElementsByTagName('DAILYSTDRATES.LIST'))
+        ];
+        rateLists.forEach(rl => {
+            const dt = (readXmlTag(rl, 'DATE') || '').trim();
+            const rt = (readXmlTag(rl, 'TRANSACTEDRATE') || readXmlTag(rl, 'RATE') || '').trim();
+            if (!rt) return;
+            const m = rt.match(/([A-Za-z]{2,6})\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*\/\s*([A-Za-z]{2,6})/);
+            if (m) {
+                const parsedRate = tallyNum(m[2]);
+                if (parsedRate > 0 && (!latestDate || dt >= latestDate)) {
+                    latestDate = dt;
+                    latestRate = parsedRate;
+                    baseCurrency = String(m[1] || '').toUpperCase();
+                }
+            }
+        });
+
+        const prev = map.get(code);
+        if (!prev || (latestRate > 0 && (!prev.rate || latestDate >= prev.latestDate))) {
+            map.set(code, {
+                code,
+                name: readXmlTag(n, 'MAILINGNAME') || readXmlTag(n, 'EXPANDEDSYMBOL') || code,
+                rate: latestRate || prev?.rate || 0,
+                baseCurrency: baseCurrency || prev?.baseCurrency || '',
+                latestDate: latestDate || prev?.latestDate || ''
+            });
+        }
+    });
+    return map;
+}
+
+const normalizeZero = (n) => {
+    const v = roundTally(n);
+    return Object.is(v, -0) || v === 0 ? 0 : v;
+};
+
+export function parseLedgerMastersXml(xmlText, options = {}) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
     if (doc.getElementsByTagName('parsererror').length > 0) {
@@ -3506,6 +3640,15 @@ export function parseLedgerMastersXml(xmlText) {
     if (!ledgerNodes.length) throw new Error('No <LEDGER> master records found in this XML document.');
 
     const groupMap = readTallyGroups(doc);
+    const currencyMap = readTallyCurrencies(doc);
+    const optionBase = String(options.baseCurrencySymbol || '').trim().toUpperCase();
+    // Detect base currency from Tally <CURRENCY> rate quotes if caller didn't pass one.
+    let detectedBase = optionBase;
+    if (!detectedBase) {
+        for (const c of currencyMap.values()) {
+            if (c.baseCurrency) { detectedBase = c.baseCurrency; break; }
+        }
+    }
     const masters = [];
 
     // 1) GROUPS first — every group that belongs to a customer/supplier or expense tree
@@ -3527,17 +3670,56 @@ export function parseLedgerMastersXml(xmlText) {
     });
 
     // 2) LEDGERS — classified by ancestry, grouped under their immediate Tally parent.
+    //    Tally sign convention for <OPENINGBALANCE>: negative = Debit, positive = Credit.
+    //    AccPro sign convention: positive = Debit, negative = Credit.
     ledgerNodes.forEach(n => {
         const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
         if (!name) return;
         const parent = readXmlTag(n, 'PARENT');
         const target = classifyByGroupTree(parent, groupMap) || mapLedgerParent(parent);
+
+        const rawCurrency = String(readXmlTag(n, 'CURRENCYNAME') || '').trim().toUpperCase();
+        const obRaw = readXmlTag(n, 'OPENINGBALANCE');
+        const fx = parseTallyFxAmount(obRaw);
+        const ledgerCurrency = (fx.currency || rawCurrency || detectedBase || '').toUpperCase();
+        const effectiveBase = (fx.baseCurrency || detectedBase || '').toUpperCase();
+        const isForeign = Boolean(
+            fx.isForeign ||
+            (ledgerCurrency && effectiveBase && ledgerCurrency !== effectiveBase)
+        );
+
+        let openingBalance = 0;
+        let openingBalanceForeign = 0;
+        let openingBalanceRate = 1;
+        let openingBalanceCurrency = ledgerCurrency || effectiveBase || '';
+
+        if (fx.isForeign) {
+            openingBalance = normalizeZero(-fx.base);
+            openingBalanceForeign = normalizeZero(-fx.foreign);
+            openingBalanceRate = fx.rate > 0 ? fx.rate : 1;
+            openingBalanceCurrency = fx.currency || ledgerCurrency;
+        } else {
+            const plainVal = normalizeZero(-fx.base);
+            openingBalance = plainVal;
+            if (isForeign && plainVal !== 0) {
+                const currInfo = currencyMap.get(ledgerCurrency);
+                openingBalanceForeign = plainVal;
+                openingBalanceRate = currInfo?.rate > 0 ? currInfo.rate : 1;
+                openingBalanceCurrency = ledgerCurrency;
+            }
+        }
+
         masters.push({
             name,
             parent,
             group: parent || '',
-            currency: readXmlTag(n, 'CURRENCYNAME'),
-            openingBalance: numFromTally(readXmlTag(n, 'OPENINGBALANCE')),
+            currency: ledgerCurrency,
+            openingBalance,
+            openingBalanceForeign,
+            openingBalanceCurrency,
+            openingBalanceRate,
+            isForeignOpening: Boolean(isForeign && (openingBalance !== 0 || openingBalanceForeign !== 0)),
+            baseCurrency: effectiveBase,
             collection: target.collection,
             kind: target.kind,
             role: target.role || '',
@@ -3547,6 +3729,8 @@ export function parseLedgerMastersXml(xmlText) {
 
     const counts = {};
     masters.forEach(m => { counts[m.collection] = (counts[m.collection] || 0) + 1; });
+    const openingBalanceCount = masters.filter(m => !String(m.kind || '').endsWith('_group') && (Number(m.openingBalance) !== 0 || Number(m.openingBalanceForeign) !== 0)).length;
+    const foreignOpeningCount = masters.filter(m => !String(m.kind || '').endsWith('_group') && m.isForeignOpening).length;
 
     return {
         formatType: 'tally_ledger_masters',
@@ -3554,11 +3738,14 @@ export function parseLedgerMastersXml(xmlText) {
         total: masters.length,
         groupCount: masters.filter(m => m.kind === 'party_group' || m.kind === 'expense_group').length,
         ledgerCount: ledgerNodes.length,
+        openingBalanceCount,
+        foreignOpeningCount,
+        baseCurrency: detectedBase,
         counts
     };
 }
 
-export function parseStockMastersXml(xmlText) {
+export function parseStockMastersXml(xmlText, options = {}) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
     if (doc.getElementsByTagName('parsererror').length > 0) {
@@ -3566,6 +3753,23 @@ export function parseStockMastersXml(xmlText) {
     }
     const nodes = Array.from(doc.getElementsByTagName('STOCKITEM'));
     if (!nodes.length) throw new Error('No <STOCKITEM> master records found in this XML document.');
+
+    const currencyMap = readTallyCurrencies(doc);
+    const optionBase = String(options.baseCurrencySymbol || '').trim().toUpperCase();
+    let detectedBase = optionBase;
+    if (!detectedBase) {
+        for (const c of currencyMap.values()) {
+            if (c.baseCurrency) { detectedBase = c.baseCurrency; break; }
+        }
+    }
+
+    // Safely read a leading numeric value from Tally qty strings like "100.000 KGS" or "100.000 KGS = 10 BOX".
+    const readLeadingQty = (raw) => {
+        const s = String(raw || '').trim();
+        if (!s) return 0;
+        const m = s.match(/-?[0-9][0-9,]*(?:\.[0-9]+)?/);
+        return m ? Math.abs(tallyNum(m[0])) : 0;
+    };
 
     // Units of measure first — stock items reference them by name.
     const unitMasters = Array.from(doc.getElementsByTagName('UNIT')).map(n => {
@@ -3602,15 +3806,71 @@ export function parseStockMastersXml(xmlText) {
     const itemMasters = nodes.map(n => {
         const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
         if (!name) return null;
+
+        let openingQty = readLeadingQty(readXmlTag(n, 'OPENINGBALANCE'));
+        const rateFx = parseTallyFxRate(readXmlTag(n, 'OPENINGRATE'));
+        const valFx = parseTallyFxAmount(readXmlTag(n, 'OPENINGVALUE'));
+        let openingRate = Math.abs(rateFx.base);
+        let openingValue = Math.abs(valFx.base);
+        let openingBalanceForeign = valFx.isForeign ? Math.abs(valFx.foreign) : 0;
+        let openingBalanceRate = valFx.isForeign ? (valFx.rate > 0 ? valFx.rate : 1) : (rateFx.isForeign && rateFx.rate > 0 ? rateFx.rate : 1);
+        let rawCurrency = String(readXmlTag(n, 'CURRENCYNAME') || valFx.currency || '').trim().toUpperCase();
+        let effectiveBase = (valFx.baseCurrency || detectedBase || '').toUpperCase();
+        let isForeign = Boolean(valFx.isForeign || rateFx.isForeign || (rawCurrency && effectiveBase && rawCurrency !== effectiveBase));
+
+        // Fallback: some Tally exports store opening stock inside BATCHALLOCATIONS.LIST.
+        if (openingQty === 0 && openingValue === 0) {
+            const batches = Array.from(n.getElementsByTagName('BATCHALLOCATIONS.LIST'));
+            batches.forEach(b => {
+                const bQty = readLeadingQty(readXmlTag(b, 'OPENINGBALANCE'));
+                const bValFx = parseTallyFxAmount(readXmlTag(b, 'OPENINGVALUE'));
+                const bRateFx = parseTallyFxRate(readXmlTag(b, 'OPENINGRATE'));
+                openingQty += bQty;
+                openingValue += Math.abs(bValFx.base);
+                if (bValFx.isForeign) {
+                    isForeign = true;
+                    openingBalanceForeign += Math.abs(bValFx.foreign);
+                    if (bValFx.rate > 0) openingBalanceRate = bValFx.rate;
+                    if (!rawCurrency && bValFx.currency) rawCurrency = bValFx.currency;
+                    if (!effectiveBase && bValFx.baseCurrency) effectiveBase = bValFx.baseCurrency;
+                }
+                if (openingRate === 0 && bRateFx.base) openingRate = Math.abs(bRateFx.base);
+            });
+        }
+
+        // Fill missing value or rate when the other two are present.
+        openingQty = normalizeZero(openingQty);
+        openingValue = normalizeZero(openingValue);
+        openingRate = normalizeZero(openingRate);
+        if (openingValue === 0 && openingQty > 0 && openingRate > 0) {
+            openingValue = normalizeZero(openingQty * openingRate);
+        } else if (openingRate === 0 && openingQty > 0 && openingValue > 0) {
+            openingRate = normalizeZero(openingValue / openingQty);
+        }
+
+        const itemCurrency = (rawCurrency || effectiveBase || '').toUpperCase();
+        if (isForeign && !valFx.isForeign && openingValue > 0 && openingBalanceForeign === 0) {
+            const currInfo = currencyMap.get(itemCurrency);
+            openingBalanceForeign = openingValue;
+            if (currInfo?.rate > 0) openingBalanceRate = currInfo.rate;
+        }
+
         return {
             name,
             group: readXmlTag(n, 'PARENT') || 'Primary',
             parent: readXmlTag(n, 'PARENT') || 'Primary',
             unit: readXmlTag(n, 'BASEUNITS') || '',
             altUnit: readXmlTag(n, 'ADDITIONALUNITS') || '',
-            openingQty: Math.abs(numFromTally(readXmlTag(n, 'OPENINGBALANCE'))),
-            openingRate: Math.abs(numFromTally(readXmlTag(n, 'OPENINGRATE'))),
-            openingValue: Math.abs(numFromTally(readXmlTag(n, 'OPENINGVALUE'))),
+            openingQty,
+            openingRate,
+            openingValue,
+            openingBalance: openingValue,
+            currency: itemCurrency,
+            openingBalanceCurrency: itemCurrency || effectiveBase || '',
+            openingBalanceForeign: normalizeZero(openingBalanceForeign),
+            openingBalanceRate,
+            isForeignOpening: Boolean(isForeign && (openingValue !== 0 || openingBalanceForeign !== 0)),
+            baseCurrency: effectiveBase,
             kind: 'product',
             collection: 'products'
         };
@@ -3618,6 +3878,8 @@ export function parseStockMastersXml(xmlText) {
 
     const masters = [...unitMasters, ...stockGroupMasters, ...itemMasters];
     const counts = { units: unitMasters.length, stock_groups: stockGroupMasters.length, products: itemMasters.length };
+    const openingBalanceCount = itemMasters.filter(m => m.openingQty > 0 || m.openingValue > 0).length;
+    const foreignOpeningCount = itemMasters.filter(m => m.isForeignOpening).length;
 
     return {
         formatType: 'tally_stock_masters',
@@ -3626,6 +3888,9 @@ export function parseStockMastersXml(xmlText) {
         groupCount: stockGroupMasters.length,
         unitCount: unitMasters.length,
         ledgerCount: itemMasters.length,
+        openingBalanceCount,
+        foreignOpeningCount,
+        baseCurrency: detectedBase,
         counts
     };
 }
@@ -3713,13 +3978,22 @@ async function runBulkImportMasters(masters, context = {}) {
 }
 
 function buildMasterDoc(m, targetUid, user, effectiveName) {
+    const ob = Number(m.openingBalance) || 0;
+    const fxFields = m.isForeignOpening ? {
+        currency: m.currency || m.openingBalanceCurrency || 'AED',
+        openingBalanceCurrency: m.openingBalanceCurrency || m.currency || 'AED',
+        openingBalanceForeign: Number(m.openingBalanceForeign) || 0,
+        openingBalanceRate: Number(m.openingBalanceRate) || 1
+    } : {};
     const base = {
         name: m.name.trim(),
         userId: targetUid,
         createdAt: serverTimestamp(),
         createdBy: user?.uid || 'import-engine',
         createdByName: effectiveName || 'Import Engine',
-        balance: 0
+        openingBalance: ob,
+        balance: ob,
+        ...fxFields
     };
 
     switch (m.kind) {
@@ -3787,6 +4061,7 @@ function buildMasterDoc(m, targetUid, user, effectiveName) {
                 category: isCustomer ? 'Sundry Debtors' : 'Sundry Creditors',
                 group: m.group || m.parent || (isCustomer ? 'Sundry Debtors' : 'Sundry Creditors'),
                 currency: m.currency || 'AED',
+                ...(ob !== 0 ? { openingBalanceCurrency: m.openingBalanceCurrency || m.currency || 'AED' } : {}),
                 isImported: true
             };
         }
@@ -3829,6 +4104,7 @@ function buildMasterDoc(m, targetUid, user, effectiveName) {
                 accountType: 'cash',
                 group: m.group || m.parent || '',
                 currency: m.currency || 'AED',
+                ...(ob !== 0 ? { openingBalanceCurrency: m.openingBalanceCurrency || m.currency || 'AED' } : {}),
                 isImported: true
             };
     }

@@ -15753,6 +15753,7 @@ export default function App() {
                 user={user}
                 dataOwnerId={dataOwnerId}
                 effectiveName={effectiveName}
+                currencySymbol={currencySymbol}
                 showToast={setToast}
             />
             </Suspense>
@@ -15768,6 +15769,7 @@ export default function App() {
                 user={user}
                 dataOwnerId={dataOwnerId}
                 effectiveName={effectiveName}
+                currencySymbol={currencySymbol}
                 showToast={setToast}
             />
             </Suspense>
@@ -41226,6 +41228,8 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
     const [summaryMode, setSummaryMode] = useState(null); // 'purchase' | 'sales'
     const [currentPage, setCurrentPage] = useState(1);
     const itemsPerPage = 12;
+    const rawCacheRef = useRef({ key: null, invoices: null, payments: null, journal_vouchers: null, stock_journals: null });
+    const requestIdRef = useRef(0);
 
     /* The lot the DISPLAYED report belongs to (before the first report, follow the picked lot) */
     const runningLotId = reportData?.lotId || selectedLotId;
@@ -41239,16 +41243,52 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
         return `${day}/${month}/${year}`;
     };
 
-    useEffect(() => { if (isOpen && initialLotId) setSelectedLotId(initialLotId); }, [isOpen, initialLotId]);
-
-    const generateReport = async (lotIdOverride) => {
+    const generateReport = async (lotIdOverride, options = {}) => {
         const lotId = typeof lotIdOverride === 'string' && lotIdOverride ? lotIdOverride : selectedLotId;
         if (!lotId) return;
-        setLoading(true);
+        const { forceRefresh = false } = options;
+        const reqId = ++requestIdRef.current;
+        const targetUid = dataOwnerId || user?.uid;
+        const cacheKey = targetUid || '';
+
+        const needFetch = forceRefresh
+            || rawCacheRef.current.key !== cacheKey
+            || !rawCacheRef.current.invoices;
+
+        if (needFetch) setLoading(true);
         setActiveFilter('ALL');
 
-        const targetUid = dataOwnerId || user?.uid;
         try {
+            let invDocs, payDocs, jvDocs, mfgDocs;
+            if (needFetch) {
+                const baseConstraints = [where('userId', '==', targetUid)];
+                const [snapInv, snapPay, snapJv, snapMfg] = await Promise.all([
+                    getDocs(query(collection(db, 'invoices'), ...baseConstraints)),
+                    getDocs(query(collection(db, 'payments'), ...baseConstraints)),
+                    getDocs(query(collection(db, 'journal_vouchers'), ...baseConstraints)),
+                    getDocs(query(collection(db, 'stock_journals'), ...baseConstraints))
+                ]);
+                if (reqId !== requestIdRef.current) return;
+                invDocs = []; snapInv.forEach(d => invDocs.push({ id: d.id, data: d.data() }));
+                payDocs = []; snapPay.forEach(d => payDocs.push({ id: d.id, data: d.data() }));
+                jvDocs = []; snapJv.forEach(d => jvDocs.push({ id: d.id, data: d.data() }));
+                mfgDocs = []; snapMfg.forEach(d => mfgDocs.push({ id: d.id, data: d.data() }));
+                rawCacheRef.current = {
+                    key: cacheKey,
+                    invoices: invDocs,
+                    payments: payDocs,
+                    journal_vouchers: jvDocs,
+                    stock_journals: mfgDocs
+                };
+            } else {
+                invDocs = rawCacheRef.current.invoices;
+                payDocs = rawCacheRef.current.payments;
+                jvDocs = rawCacheRef.current.journal_vouchers;
+                mfgDocs = rawCacheRef.current.stock_journals;
+            }
+
+            if (reqId !== requestIdRef.current) return;
+
             const transactions = [];
             const purchaseLines = [];   // item lines for the PURCHASE SUMMARY
             const salesLines = [];      // item lines for the SALES SUMMARY
@@ -41284,14 +41324,10 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                 });
             };
 
-            // 1. Fetch Invoices (Purchase/Sales)
-            const baseConstraints = [where('userId', '==', targetUid)];
-            // No role-based createdBy filter. All roles see all data.
-
-            const qInv = query(collection(db, 'invoices'), ...baseConstraints);
-            const snapInv = await getDocs(qInv);
-            snapInv.forEach(doc => {
-                const d = doc.data();
+            // 1. Invoices (Purchase/Sales) — skip soft-deleted vouchers to match Lot Wise Details
+            invDocs.forEach(doc => {
+                const d = doc.data;
+                if (isVoucherDeleted(d)) return;
                 let matchAmount = 0; let docQty = 0;
                 let lotLines = [];   // item lines belonging to the selected lot
 
@@ -41333,14 +41369,10 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                 }
             });
 
-            // 2. Fetch Payments (Direct Expenses Only)
-            // STRICT MODE: Only fetch 'out' (Payments) where transactionCategory is 'expense'. 
-            // Completely Ignore party payments, receipts, etc.
-            const qPay = query(collection(db, 'payments'), ...baseConstraints);
-            const snapPay = await getDocs(qPay);
-
-            snapPay.forEach(doc => {
-                const d = doc.data();
+            // 2. Payments (Direct Expenses Only) — skip soft-deleted vouchers
+            payDocs.forEach(doc => {
+                const d = doc.data;
+                if (isVoucherDeleted(d)) return;
 
                 // 🛑 FILTER 1: Must belong to this Lot
                 if (d.lotId !== lotId) return;
@@ -41370,11 +41402,10 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                 });
             });
 
-            // 3. ✅ FETCH JOURNAL VOUCHERS (JVs) - THIS WAS MISSING
-            const qJv = query(collection(db, 'journal_vouchers'), ...baseConstraints);
-            const snapJv = await getDocs(qJv);
-            snapJv.forEach(doc => {
-                const d = doc.data();
+            // 3. Journal Vouchers (JVs) — skip soft-deleted vouchers
+            jvDocs.forEach(doc => {
+                const d = doc.data;
+                if (isVoucherDeleted(d)) return;
                 if (d.lotId === lotId) {
                     const amt = safeNum(d.amount);
                     // Add to Total Expense
@@ -41394,12 +41425,10 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                 }
             });
 
-            // 4. Fetch Manufacturing (BOM)
-            const qMfg = query(collection(db, 'stock_journals'), ...baseConstraints);
-            const snapMfg = await getDocs(qMfg);
-
-            snapMfg.forEach(doc => {
-                const d = doc.data();
+            // 4. Manufacturing (BOM) — skip soft-deleted vouchers
+            mfgDocs.forEach(doc => {
+                const d = doc.data;
+                if (isVoucherDeleted(d)) return;
 
                 // Consumed (Usage)
                 if (d.consumedLotId === lotId && d.consumed) {
@@ -41438,6 +41467,8 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
             const cashProfit = totalSales - (totalPurchase + totalExpense);
             const realProfit = (totalSales + closingStockValue) - (totalPurchase + totalExpense);
 
+            if (reqId !== requestIdRef.current) return;
+
             setReportData({
                 lotId,
                 summary: { totalPurchase, totalExpense, totalSales, cashProfit, realProfit, qtyIn, qtyOut, balanceQty, closingStockValue },
@@ -41449,19 +41480,26 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
             });
 
         } catch (e) { console.error(e); alert("Error: " + e.message); }
-        finally { setLoading(false); }
+        finally { if (reqId === requestIdRef.current) setLoading(false); }
     };
 
-    /* Picking another lot while a report is on screen must not silently relabel the running report */
-    const handleLotPick = async (v) => {
-        const shownLotId = reportData?.lotId;
-        if (reportData && shownLotId && v && v !== shownLotId) {
-            const shownName = lots.find(l => l.id === shownLotId)?.name || 'the current lot';
-            const pickedName = lots.find(l => l.id === v)?.name || 'the selected lot';
-            const ok = (await confirmAction(`Do you want to change the running details to the new lot?\n\nNow showing: ${shownName}\nSelected: ${pickedName}`));
-            if (ok) { setSelectedLotId(v); generateReport(v); return; }
+    // Reset cache when modal closes; auto-load when opened with initialLotId
+    useEffect(() => {
+        if (!isOpen) {
+            rawCacheRef.current = { key: null, invoices: null, payments: null, journal_vouchers: null, stock_journals: null };
+            return;
         }
+        if (initialLotId) {
+            setSelectedLotId(initialLotId);
+            generateReport(initialLotId);
+        }
+    }, [isOpen, initialLotId]);
+
+    /* Switch instantly when picking another lot from the dropdown (uses in-modal cache when loaded) */
+    const handleLotPick = (v) => {
         setSelectedLotId(v);
+        if (v) generateReport(v);
+        else setReportData(null);
     };
 
     const getFilteredTransactions = () => {
@@ -41890,7 +41928,7 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                         className={`h-8 shrink-0 px-2.5 rounded text-[11px] font-bold flex items-center gap-1 transition-colors ${summaryMode === 'sales' ? 'bg-emerald-700 text-white' : 'bg-emerald-500 text-white hover:bg-emerald-600'}`}
                         title="Summarise every sold item of this lot: quantity, value and average rate"
                     ><ShoppingBag size={14} /> <span className="hidden lg:inline">Sales Summary</span></button>
-                    <button onClick={() => generateReport()} className="h-8 shrink-0 px-4 rounded bg-blue-600 text-[11px] font-bold text-white hover:bg-blue-700">Show Report</button>
+                    <button onClick={() => generateReport(selectedLotId, { forceRefresh: true })} disabled={!selectedLotId || loading} className="h-8 shrink-0 px-4 rounded bg-blue-600 text-[11px] font-bold text-white hover:bg-blue-700 disabled:opacity-50" title="Reload latest data for the selected lot">{loading ? 'Loading...' : 'Show Report'}</button>
                 </div>
             }
         >
