@@ -6,12 +6,12 @@
  * has to change this file, package.json and public/version.json.
  *
  * Keep the three in step:
- *   · package.json            "2.8.39"
- *   · public/version.json     "V2.8.39"
+ *   · package.json            "2.8.40"
+ *   · public/version.json     "V2.8.40"
  *   · this file               APP_VERSION / APP_VERSION_LABEL
  */
-export const APP_VERSION = '2.8.39';
-export const APP_VERSION_LABEL = 'V2.8.39';
+export const APP_VERSION = '2.8.40';
+export const APP_VERSION_LABEL = 'V2.8.40';
 
 const parts = (v) => String(v || '')
     .replace(/^[vV]/, '')

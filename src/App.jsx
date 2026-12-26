@@ -27413,6 +27413,8 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             if (voucherTypeFilter === 'in') return 'Receipts Register';
             if (voucherTypeFilter === 'contra') return 'Contra Register';
             if (voucherTypeFilter === 'journal') return 'Journal Register';
+            if (voucherTypeFilter === 'DR_ONLY') return 'Day Book (DR Only)';
+            if (voucherTypeFilter === 'CR_ONLY') return 'Day Book (CR Only)';
             return 'Day Book';
         }
         return getReportTitle();
@@ -28691,7 +28693,15 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             if (viewCurrency !== 'ALL') matchesCurrency = (t.currencyId === viewCurrency);
 
             let matchesVoucherType = true;
-            if (voucherTypeFilter !== 'ALL') {
+            if (voucherTypeFilter === 'DR_ONLY') {
+                matchesVoucherType = viewCurrency !== 'ALL'
+                    ? (safeNum(t.foreignIn) > 0)
+                    : (safeNum(t.amountIn) > 0);
+            } else if (voucherTypeFilter === 'CR_ONLY') {
+                matchesVoucherType = viewCurrency !== 'ALL'
+                    ? (safeNum(t.foreignOut) > 0)
+                    : (safeNum(t.amountOut) > 0);
+            } else if (voucherTypeFilter !== 'ALL') {
                 matchesVoucherType = (t.type === voucherTypeFilter);
             }
 
@@ -30296,6 +30306,8 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                 <option value="contra">CONTRA</option>
                                 <option value="journal">JOURNAL</option>
                                 <option value="manufacturing">STOCK JOURNAL</option>
+                                <option value="DR_ONLY">ALL DR VCHRS ONLY</option>
+                                <option value="CR_ONLY">ALL CR VCHRS ONLY</option>
                             </select>
                          </div>
 
@@ -30603,6 +30615,8 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                             <option value="contra">CONTRA</option>
                                             <option value="journal">JOURNAL</option>
                                             <option value="manufacturing">STOCK JOURNAL</option>
+                                            <option value="DR_ONLY">ALL DR VCHRS ONLY</option>
+                                            <option value="CR_ONLY">ALL CR VCHRS ONLY</option>
                                         </select>
                                     </label>
                                 </div>
@@ -41331,11 +41345,15 @@ const LotProfitabilityModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwne
                 let matchAmount = 0; let docQty = 0;
                 let lotLines = [];   // item lines belonging to the selected lot
 
-                // Check Main Lot
-                if (d.lotId === lotId) {
-                    matchAmount = safeNum(d.totalAmount);
-                    lotLines = d.items || [];
-                    if (d.items) docQty = d.items.reduce((s, i) => s + safeNum(i.quantity), 0);
+                // Check Main Lot first — matches Lot Wise Details (`lotStats`) where a set
+                // header `d.lotId` owns the whole invoice; only fall back to line-item
+                // `item.lotId` for true split-lot invoices with no header `d.lotId`.
+                if (d.lotId) {
+                    if (d.lotId === lotId) {
+                        matchAmount = safeNum(d.totalAmount);
+                        lotLines = d.items || [];
+                        if (d.items) docQty = d.items.reduce((s, i) => s + safeNum(i.quantity), 0);
+                    }
                 } else if (d.items) {
                     // Check Item Lot (Split)
                     const lotItems = d.items.filter(item => item.lotId === lotId);
