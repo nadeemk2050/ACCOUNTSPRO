@@ -27738,7 +27738,8 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                                 } else if (d.splits) {
                                     let sAmt = 0;
                                     d.splits.forEach(s => { if ((s.targetId || s.partyId || s.accountId) === filter.id) sAmt += (Number(s.amount) || 0); });
-                                    if (sAmt > 0) { if (d.type === 'in') amtOut += sAmt; else amtIn += sAmt; }
+                                    const sBase = sAmt * exRate;
+                                    if (sBase > 0) { if (d.type === 'in') amtOut += sBase; else amtIn += sBase; }
                                 }
                             }
                         } else if (docType === 'jv') {
@@ -28070,6 +28071,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                     rateIn: extra.rateIn || 0, rateOut: extra.rateOut || 0,
                     foreignIn: extra.foreignIn || 0, foreignOut: extra.foreignOut || 0,
                     currencyId: d.currencyId || 'BASE',
+                    currencySymbol: d.currencySymbol || '',
                     type: d.type || (doc.ref.path.includes('stock_journals') ? 'manufacturing' : 'unknown'),
                     details: detailedItems,
                     narration: d.narration || d.description || '',
@@ -28357,7 +28359,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
                             if (d.partyId === activeFilter.id) {
                                 // For multi-split payments, use the split-specific amount,
                                 // not the total — otherwise the first party gets the full sum.
-                                const usedAmt = (d.isMulti && splitMatch) ? sAmt : amt;
+                                const usedAmt = (d.isMulti && splitMatch) ? sBaseAmt : amt;
                                 const usedFAmt = (d.isMulti && splitMatch) ? sForeignAmt : fAmt;
                                 row = buildRow(doc, d, { amtIn: d.type === 'out' ? usedAmt : 0, amtOut: d.type === 'in' ? usedAmt : 0, foreignIn: d.type === 'out' ? usedFAmt : 0, foreignOut: d.type === 'in' ? usedFAmt : 0 });
                             }
@@ -28680,6 +28682,8 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
 
     // Data Processing & Display Logic
     const { processedData, totalPages, summary, fullList, detailedRows, displayCurrency, scopeTotal } = useMemo(() => {
+        const selectedCurrencyObj = viewCurrency !== 'ALL' ? currencies.find(c => c.id === viewCurrency) : null;
+        const selectedCurrencySym = String(selectedCurrencyObj?.symbol || viewCurrency || '').trim().toUpperCase();
         let filtered = transactions.filter(t => {
             const matchesSearch = !deferredSearchTerm
                 ? true
@@ -28690,7 +28694,13 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             if (viewFilter === 'dr') matchesView = (t.amountIn > 0);
             if (viewFilter === 'cr') matchesView = (t.amountOut > 0);
             let matchesCurrency = true;
-            if (viewCurrency !== 'ALL') matchesCurrency = (t.currencyId === viewCurrency);
+            if (viewCurrency !== 'ALL') {
+                const rowCid = String(t.currencyId || '').trim();
+                const rowSym = String(t.currencySymbol || currencies.find(c => c.id === rowCid)?.symbol || '').trim().toUpperCase();
+                matchesCurrency = rowCid === viewCurrency
+                    || (selectedCurrencySym && rowCid.toUpperCase() === selectedCurrencySym)
+                    || (selectedCurrencySym && rowSym === selectedCurrencySym);
+            }
 
             let matchesVoucherType = true;
             if (voucherTypeFilter === 'DR_ONLY') {
@@ -29201,7 +29211,7 @@ const LedgerModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerId, userR
             detailedRows: detailedList,
             displayCurrency: sym
         };
-    }, [transactions, deferredSearchTerm, powerSearch, searchScope, sortOrder, currentPage, viewFilter, viewCurrency, hiddenSet, filter.id, filter.type, filter.startDate, openingBalance, openingQty, openingRate, voucherTypeFilter, summaryMode, itemClsBasis, openingFifoQueue, openingFifoShort]);
+    }, [transactions, deferredSearchTerm, powerSearch, searchScope, sortOrder, currentPage, viewFilter, viewCurrency, currencies, hiddenSet, filter.id, filter.type, filter.startDate, openingBalance, openingQty, openingRate, voucherTypeFilter, summaryMode, itemClsBasis, openingFifoQueue, openingFifoShort]);
 
     // ── STAGE 2: "matched in" badges — ONE pass over the VISIBLE page only ────
     // Returns null while idle, so an ordinary render does zero extra work.
