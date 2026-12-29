@@ -98,6 +98,9 @@ const ChartOfMastersModal = ({
 
     useEffect(() => {
         setExpandedGroups(new Set());
+        setBulkEditMode(false);
+        setBulkSelected({});
+        setBulkProgress('');
     }, [activeTab]);
 
     // ─── INLINE MASTER EDITOR ────────────────────────────────────────────────
@@ -110,6 +113,15 @@ const ChartOfMastersModal = ({
     const [moveType, setMoveType] = useState('');
     const [savingRow, setSavingRow] = useState(false);
     const [rowMsg, setRowMsg] = useState(null);
+
+    // ─── BULK EDIT MODE ───────────────────────────────────────────────────────
+    // Toggleable from the 2nd top bar inside any master section. Shows a checkbox
+    // on every master row; checking a row reveals inline Move Type + Opening Balance
+    // fields right on that row, and Save applies every change with a single password prompt.
+    const [bulkEditMode, setBulkEditMode] = useState(false);
+    const [bulkSelected, setBulkSelected] = useState({}); // { [id]: { openingBalance, moveType, origBalance, item } }
+    const [bulkSaving, setBulkSaving] = useState(false);
+    const [bulkProgress, setBulkProgress] = useState('');
 
     // Type-a-letter jump (scroll + flash the first record matching the search)
     const listScrollRef = React.useRef(null);
@@ -755,6 +767,164 @@ const ChartOfMastersModal = ({
             }
         } finally {
             setSavingRow(false);
+        }
+    };
+
+    // ─── BULK EDIT HELPERS ────────────────────────────────────────────────────
+    const tabSupportsOpeningBalance = (editFields[activeTab] || []).some(f => f.key === 'openingBalance');
+    const tabMoveSourceType = MOVE_SOURCE_TYPE[activeTab] || null;
+
+    const buildBulkEntry = (item) => {
+        const origBal = (item.openingBalance === undefined || item.openingBalance === null) ? '' : String(item.openingBalance);
+        return {
+            item,
+            origBalance: origBal,
+            openingBalance: origBal,
+            moveType: ''
+        };
+    };
+
+    const toggleBulkEditMode = (visibleGroupNames = []) => {
+        if (bulkEditMode) {
+            setBulkEditMode(false);
+            setBulkSelected({});
+            setBulkProgress('');
+            return;
+        }
+        cancelRowEdit();
+        cancelGroupEdit();
+        setRowMsg(null);
+        setBulkSelected({});
+        setBulkProgress('');
+        setBulkEditMode(true);
+        // Make checkboxes immediately visible if all groups were collapsed
+        if (!isDetailedView && visibleGroupNames.length > 0 && expandedGroups.size === 0) {
+            setExpandedGroups(new Set(visibleGroupNames));
+        }
+    };
+
+    const toggleBulkRow = (item) => {
+        setBulkSelected(prev => {
+            const next = { ...prev };
+            if (next[item.id]) delete next[item.id];
+            else next[item.id] = buildBulkEntry(item);
+            return next;
+        });
+    };
+
+    const toggleBulkGroup = (items) => {
+        if (!items || items.length === 0) return;
+        setBulkSelected(prev => {
+            const allChecked = items.every(it => !!prev[it.id]);
+            const next = { ...prev };
+            if (allChecked) {
+                items.forEach(it => { delete next[it.id]; });
+            } else {
+                items.forEach(it => { if (!next[it.id]) next[it.id] = buildBulkEntry(it); });
+            }
+            return next;
+        });
+    };
+
+    const updateBulkEntry = (id, patch) => {
+        setBulkSelected(prev => {
+            if (!prev[id]) return prev;
+            return { ...prev, [id]: { ...prev[id], ...patch } };
+        });
+    };
+
+    const isBulkEntryChanged = (entry) => {
+        if (!entry) return false;
+        const moveChanged = Boolean(entry.moveType);
+        const balChanged = tabSupportsOpeningBalance
+            && String(entry.openingBalance ?? '').trim() !== String(entry.origBalance ?? '').trim();
+        return moveChanged || balChanged;
+    };
+
+    const buildRowFormData = (item, newOpeningBalance) => {
+        const form = {};
+        (editFields[activeTab] || []).forEach(field => {
+            const v = item[field.key];
+            form[field.key] = (v === undefined || v === null) ? '' : v;
+        });
+        if (activeTab === 'CUSTOMERS') {
+            form.banks = Array.isArray(item.banks) ? item.banks.map(b => ({ ...b })) : [];
+        }
+        if (tabSupportsOpeningBalance) {
+            form.openingBalance = newOpeningBalance;
+        }
+        return form;
+    };
+
+    const saveBulkChanges = async () => {
+        const entries = Object.values(bulkSelected).filter(isBulkEntryChanged);
+        if (entries.length === 0) {
+            setRowMsg({ type: 'error', text: 'No changes to save. Change a master\'s type or opening balance first.' });
+            return;
+        }
+
+        const moveCount = entries.filter(e => e.moveType).length;
+        const promptLabel = moveCount > 0
+            ? `Bulk Edit: Save ${entries.length} master(s) (${moveCount} will be moved & transactions updated)`
+            : `Bulk Edit: Save opening balance changes for ${entries.length} master(s)`;
+
+        const verified = onVerifyAdminPassword ? await onVerifyAdminPassword(promptLabel) : true;
+        if (!verified) return;
+
+        setBulkSaving(true);
+        setRowMsg(null);
+        let moved = 0;
+        let updated = 0;
+        const failed = {};
+        let firstError = '';
+
+        for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            const item = entry.item;
+            setBulkProgress(`Saving ${i + 1} / ${entries.length}: ${item.name}`);
+            try {
+                const formData = buildRowFormData(item, entry.openingBalance);
+                let res;
+                if (entry.moveType) {
+                    res = await onChartMove?.(currentTab.collectionName, item.id, formData, entry.moveType, { skipPassword: true });
+                    if (res?.ok) {
+                        moved++;
+                        touchRowMeta(item.id, 'MOVED', null);
+                    }
+                } else {
+                    res = await onChartUpdate?.(currentTab.collectionName, item.id, formData, { skipPassword: true });
+                    if (res?.ok) {
+                        updated++;
+                        touchRowMeta(item.id, 'UPDATED', null);
+                    }
+                }
+                if (!res?.ok) {
+                    failed[item.id] = entry;
+                    if (!firstError) firstError = res?.error || (res?.cancelled ? 'Cancelled' : 'Failed');
+                }
+            } catch (err) {
+                failed[item.id] = entry;
+                if (!firstError) firstError = err.message || 'Unknown error';
+            }
+        }
+
+        setBulkSaving(false);
+        setBulkProgress('');
+
+        const failCount = Object.keys(failed).length;
+        if (failCount === 0) {
+            setBulkSelected({});
+            setBulkEditMode(false);
+            const parts = [];
+            if (moved > 0) parts.push(`${moved} moved`);
+            if (updated > 0) parts.push(`${updated} opening balance${updated === 1 ? '' : 's'} updated`);
+            setRowMsg({ type: 'success', text: `Bulk Edit complete: ${parts.join(', ')}.` });
+        } else {
+            setBulkSelected(failed);
+            setRowMsg({
+                type: 'error',
+                text: `Bulk Edit partial: ${moved} moved, ${updated} updated, ${failCount} failed (${firstError}). Failed rows remain selected.`
+            });
         }
     };
 
@@ -1829,6 +1999,56 @@ const ChartOfMastersModal = ({
                         </div>
                     ) : (
                         <>
+                        {bulkEditMode && (() => {
+                            const selectedList = Object.values(bulkSelected);
+                            const changedCount = selectedList.filter(isBulkEntryChanged).length;
+                            return (
+                                <div className="mb-3 px-4 py-2.5 rounded-xl border-2 border-orange-300 bg-orange-50 flex flex-wrap items-center justify-between gap-2 sticky top-0 z-20 shadow-sm">
+                                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                                        <span className="font-black uppercase tracking-wide text-orange-800">
+                                            Bulk Edit Active
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded-full bg-white border border-orange-200 font-bold text-orange-700">
+                                            {selectedList.length} selected
+                                        </span>
+                                        <span className={`px-2 py-0.5 rounded-full font-bold ${changedCount > 0 ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
+                                            {changedCount} changed
+                                        </span>
+                                        {bulkProgress && (
+                                            <span className="inline-flex items-center gap-1.5 text-orange-900 font-bold">
+                                                <Loader2 size={13} className="animate-spin" />
+                                                {bulkProgress}
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <button
+                                            onClick={() => setBulkSelected({})}
+                                            disabled={bulkSaving || selectedList.length === 0}
+                                            className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-600 border border-slate-200"
+                                        >
+                                            Clear Selection
+                                        </button>
+                                        <button
+                                            onClick={saveBulkChanges}
+                                            disabled={bulkSaving || changedCount === 0}
+                                            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-black bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white shadow-sm"
+                                        >
+                                            {bulkSaving ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                                            Save Changes ({changedCount})
+                                        </button>
+                                        <button
+                                            onClick={() => toggleBulkEditMode()}
+                                            disabled={bulkSaving}
+                                            className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-700"
+                                        >
+                                            <X size={13} />
+                                            Cancel
+                                        </button>
+                                    </div>
+                                </div>
+                            );
+                        })()}
                         <div className="overflow-x-auto border border-slate-100 rounded-xl">
                             <table className="w-full text-left border-collapse text-sm">
                                 <thead>
@@ -1854,7 +2074,7 @@ const ChartOfMastersModal = ({
                                             </div>
                                         </th>
                                         <th className="py-3 px-6 font-semibold text-slate-700">
-                                            <div className="flex items-center gap-1.5">
+                                            <div className="flex items-center gap-1.5 flex-wrap">
                                                 <span>Ledger Name</span>
                                                 <button
                                                     onClick={() => {
@@ -1868,6 +2088,19 @@ const ChartOfMastersModal = ({
                                                     <Plus size={13} className="stroke-[3]" />
                                                     <span className="text-[10px] font-black uppercase tracking-wide whitespace-nowrap">Add new ledger</span>
                                                 </button>
+                                                {(tabMoveSourceType || tabSupportsOpeningBalance) && (
+                                                    <button
+                                                        onClick={() => toggleBulkEditMode(groupNamesList)}
+                                                        disabled={bulkSaving}
+                                                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border transition-colors ${bulkEditMode ? 'bg-orange-600 text-white border-orange-700 hover:bg-orange-700' : 'bg-orange-50 hover:bg-orange-100 text-orange-700 border-orange-200'}`}
+                                                        title="Bulk edit: check multiple masters to change their account type or opening balance and save together"
+                                                    >
+                                                        <ArrowRightLeft size={12} className="stroke-[2.5]" />
+                                                        <span className="text-[10px] font-black uppercase tracking-wide whitespace-nowrap">
+                                                            {bulkEditMode ? 'Exit Bulk Edit' : 'Bulk Edit'}
+                                                        </span>
+                                                    </button>
+                                                )}
                                             </div>
                                         </th>
                                         <th className="py-3 px-6 font-semibold text-slate-700 text-center w-40">Vouchers Count</th>
@@ -1901,6 +2134,16 @@ const ChartOfMastersModal = ({
                                                         <td colSpan={6} className="py-2.5 px-4">
                                                             <div className="flex items-center justify-between">
                                                                 <div className="flex items-center gap-2">
+                                                                    {bulkEditMode && items.length > 0 && (
+                                                                        <input
+                                                                            type="checkbox"
+                                                                            checked={items.every(it => !!bulkSelected[it.id])}
+                                                                            onChange={(e) => { e.stopPropagation(); toggleBulkGroup(items); }}
+                                                                            onClick={(e) => e.stopPropagation()}
+                                                                            className="w-4 h-4 accent-orange-600 cursor-pointer shrink-0"
+                                                                            title={`Select / deselect all ${items.length} record(s) in ${gName}`}
+                                                                        />
+                                                                    )}
                                                                     {isExpanded ? (
                                                                         <ChevronDown size={16} className="text-[#005994]/60" />
                                                                     ) : (
@@ -2072,19 +2315,65 @@ const ChartOfMastersModal = ({
                                                         ) : (
                                                             items.map((item) => {
                                                                 globalIndex++;
+                                                                const bulkEntry = bulkSelected[item.id] || null;
+                                                                const bulkDirty = isBulkEntryChanged(bulkEntry);
                                                                 return [
                                                                     <tr 
                                                                         key={item.id} 
                                                                         data-row-id={item.id}
-                                                                        className={`transition-colors ${flashRowId === item.id ? 'bg-amber-100' : 'hover:bg-slate-50/50'}`}
+                                                                        className={`transition-colors ${bulkDirty ? 'bg-amber-50/90' : bulkEntry ? 'bg-orange-50/60' : flashRowId === item.id ? 'bg-amber-100' : 'hover:bg-slate-50/50'}`}
                                                                     >
                                                                         <td className="py-3 px-4 text-slate-400 font-medium">{globalIndex}</td>
                                                                         <td className="py-3 px-6 text-slate-400 text-xs font-semibold uppercase">{gName}</td>
                                                                         <td className="py-3 px-6 font-semibold text-slate-900">
                                                                             <div className="flex items-center gap-2 flex-wrap">
+                                                                                {bulkEditMode && (
+                                                                                    <input
+                                                                                        type="checkbox"
+                                                                                        checked={!!bulkEntry}
+                                                                                        onChange={() => toggleBulkRow(item)}
+                                                                                        disabled={bulkSaving}
+                                                                                        className="w-4 h-4 accent-orange-600 cursor-pointer shrink-0"
+                                                                                        title={`Select "${item.name}" for bulk edit`}
+                                                                                    />
+                                                                                )}
                                                                                 <span>{item.name}</span>
                                                                                 {activeTab === 'ITEMS' && item.hscode && (
                                                                                     <span className="text-[9px] bg-slate-100 border border-slate-200 text-slate-500 px-1.5 py-0.5 rounded font-bold whitespace-nowrap">HS {item.hscode}</span>
+                                                                                )}
+                                                                                {bulkEditMode && bulkEntry && (
+                                                                                    <div className="flex flex-wrap items-center gap-2 ml-2 bg-white border border-orange-200 rounded-lg px-2 py-1 shadow-xs">
+                                                                                        {tabMoveSourceType && (
+                                                                                            <label className="flex items-center gap-1">
+                                                                                                <ArrowRightLeft size={12} className="text-orange-600 shrink-0" />
+                                                                                                <select
+                                                                                                    value={bulkEntry.moveType}
+                                                                                                    onChange={(e) => updateBulkEntry(item.id, { moveType: e.target.value })}
+                                                                                                    disabled={bulkSaving}
+                                                                                                    className={`text-xs border rounded px-1.5 py-0.5 font-bold outline-none bg-white ${bulkEntry.moveType ? 'border-orange-500 text-orange-800 ring-1 ring-orange-200' : 'border-slate-200 text-slate-600'}`}
+                                                                                                    title="Move this master to another account type"
+                                                                                                >
+                                                                                                    <option value="">Keep: {currentTab?.label}</option>
+                                                                                                    {MOVE_TARGETS.filter(t => t.value !== tabMoveSourceType).map(t => (
+                                                                                                        <option key={t.value} value={t.value}>Move to: {t.label}</option>
+                                                                                                    ))}
+                                                                                                </select>
+                                                                                            </label>
+                                                                                        )}
+                                                                                        {tabSupportsOpeningBalance && (
+                                                                                            <label className="flex items-center gap-1">
+                                                                                                <span className="text-[10px] font-black uppercase text-slate-400 whitespace-nowrap">Op. Bal</span>
+                                                                                                <input
+                                                                                                    type="number"
+                                                                                                    value={bulkEntry.openingBalance}
+                                                                                                    onChange={(e) => updateBulkEntry(item.id, { openingBalance: e.target.value })}
+                                                                                                    disabled={bulkSaving}
+                                                                                                    className={`w-28 text-xs border rounded px-2 py-0.5 font-bold text-right outline-none ${String(bulkEntry.openingBalance ?? '').trim() !== String(bulkEntry.origBalance ?? '').trim() ? 'border-emerald-500 text-emerald-800 ring-1 ring-emerald-200 bg-emerald-50/40' : 'border-slate-200 text-slate-800'}`}
+                                                                                                    placeholder="0"
+                                                                                                />
+                                                                                            </label>
+                                                                                        )}
+                                                                                    </div>
                                                                                 )}
                                                                             </div>
                                                                         </td>
