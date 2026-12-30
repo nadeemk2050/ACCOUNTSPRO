@@ -71,6 +71,7 @@ temp_matches.txt
 temp_simple_list.txt
 temp_table.txt
 *backup*.jsx
+!src/BackupHistoryModal.jsx
 *backup*.js
 *backup*.txt
 
