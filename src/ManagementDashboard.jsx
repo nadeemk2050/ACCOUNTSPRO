@@ -72,6 +72,7 @@ const ManagementDashboard = ({
     onImportAccountsMastersXml,
     onImportStockGroupsXml,
     onImportStockMastersXml,
+    onImportAllMastersXml,
     onShowBackupLog,
     functions,
     dataOwnerId,
@@ -2182,6 +2183,13 @@ const ManagementDashboard = ({
                                             onClick={onImportDayBookXml}
                                             color="red"
                                             icon={<FileSpreadsheet />}
+                                        />
+                                        <ActionCard
+                                            title="IMPORT ALL MASTERS (XML)"
+                                            desc="One-file Tally import: ALL groups, ledgers, stock groups, stock items & units. Expenses → Indirect Expenses, Liabilities → Parties — review & edit before saving."
+                                            onClick={onImportAllMastersXml}
+                                            color="green"
+                                            icon={<Layers />}
                                         />
                                         <ActionCard
                                             title="IMPORT ACCOUNT GROUPS FROM XML"

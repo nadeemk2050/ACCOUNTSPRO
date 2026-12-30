@@ -163,6 +163,7 @@ const ImportJournalExcelModal = lazy(() => import('./ImportJournalExcelModal.jsx
 const ImportPurchaseExcelModal = lazy(() => import('./ImportPurchaseExcelModal.jsx'));
 const ImportDayBookXmlModal = lazy(() => import('./ImportDayBookXmlModal.jsx'));
 const ImportMastersXmlModal = lazy(() => import('./ImportMastersXmlModal.jsx'));
+const ImportAllMastersXmlModal = lazy(() => import('./ImportAllMastersXmlModal.jsx'));
 const ImportMasterGroupsXmlModal = lazy(() => import('./ImportMasterGroupsXmlModal.jsx'));
 const V201VerifyReportModal = lazy(() => import('./V201VerifyReportModal.jsx'));
 const V311ReportModal = lazy(() => import('./V311ReportModal.jsx'));
@@ -15427,6 +15428,7 @@ export default function App() {
                     onImportAccountsMastersXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_accounts_masters_xml'); }}
                     onImportStockGroupsXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_stock_groups_xml'); }}
                     onImportStockMastersXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_stock_masters_xml'); }}
+                    onImportAllMastersXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_all_masters_xml'); }}
                     onShowBackupLog={() => { setModalStack(s => [...s, 'management']); setActiveModal('backup_log'); }}
                     onChangePassword={handleChangePassword}
                     onManageUsers={() => { setModalStack(s => [...s, 'management']); setActiveModal('manage_users'); }}
@@ -15742,6 +15744,21 @@ export default function App() {
                 effectiveName={effectiveName}
                 currencySymbol={currencySymbol}
                 currencies={currencies}
+                showToast={setToast}
+            />
+            </Suspense>
+            )}
+
+            {getModalState('import_all_masters_xml').isOpen && (
+            <Suspense fallback={null}>
+            <ImportAllMastersXmlModal
+                isOpen={true}
+                onClose={handleCloseModal}
+                onBack={handleModalBack}
+                user={user}
+                dataOwnerId={dataOwnerId}
+                effectiveName={effectiveName}
+                currencySymbol={currencySymbol}
                 showToast={setToast}
             />
             </Suspense>

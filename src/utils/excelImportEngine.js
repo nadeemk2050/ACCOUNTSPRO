@@ -3630,6 +3630,456 @@ const normalizeZero = (n) => {
     return Object.is(v, -0) || v === 0 ? 0 : v;
 };
 
+/**
+ * Unified "ALL MASTERS" XML parser (e.g. Tally All Masters export `ALLMASTER.XML`).
+ * Reads <GROUP>, <LEDGER>, <STOCKGROUP>, <STOCKITEM>, <UNIT> and <CURRENCY> in one pass.
+ * Default mapping rules:
+ *  - ANY expense (Direct / Indirect / Purchase Accounts) -> Indirect Expenses (`expenses` / `expense_groups`)
+ *  - ALL liabilities (Debtors, Creditors, Current Liabilities, Loans, Provisions, Duties & Taxes, Suspense, Branch) -> Parties (`parties` / `party_groups`)
+ *  - Every ledger keeps its exact Tally parent group name so it stays under the same group as in Tally.
+ *  - Every row can be inspected and changed in the UI before importing.
+ */
+const LIABILITY_PRIMARY_KEYS = new Set([
+    'sundrydebtors', 'sundrycreditors', 'currentliabilities',
+    'loansliability', 'provisions', 'dutiesandtaxes', 'dutiestaxes',
+    'branchdivisions', 'suspenseac', 'suspenseaccount'
+]);
+const EXPENSE_PRIMARY_KEYS = new Set([
+    'indirectexpenses', 'directexpenses', 'purchaseaccounts'
+]);
+const BANK_CASH_PRIMARY_KEYS = new Set([
+    'cashinhand', 'bankaccounts', 'bankodac', 'bankoccac'
+]);
+const ASSET_PRIMARY_KEYS = new Set([
+    'currentassets', 'fixedassets', 'investments', 'depositsasset',
+    'loansadvancesasset', 'miscexpensesasset', 'stockinhand'
+]);
+const INCOME_PRIMARY_KEYS = new Set([
+    'salesaccounts', 'directincomes', 'indirectincomes'
+]);
+
+const classifyAllMastersGroup = (nameOrParent, groupMap) => {
+    const cls = classifyByGroupTree(nameOrParent, groupMap);
+    const rootKey = groupKey(cls?.primaryGroup || nameOrParent);
+    const label = cls?.label || '';
+
+    if (EXPENSE_PRIMARY_KEYS.has(rootKey)) {
+        return {
+            primaryKey: rootKey,
+            primaryGroup: cls?.primaryGroup || nameOrParent,
+            detectedType: label || 'Expense',
+            category: 'expense',
+            groupCollection: 'expense_groups',
+            groupSaveTarget: 'indirect_expense_groups',
+            ledgerCollection: 'expenses',
+            ledgerKind: 'expense',
+            ledgerRole: '',
+            ledgerLabel: 'Indirect Expenses'
+        };
+    }
+    if (LIABILITY_PRIMARY_KEYS.has(rootKey)) {
+        const isDebtors = rootKey === 'sundrydebtors';
+        return {
+            primaryKey: rootKey,
+            primaryGroup: cls?.primaryGroup || nameOrParent,
+            detectedType: label || 'Liability / Party',
+            category: 'liability',
+            groupCollection: 'party_groups',
+            groupSaveTarget: 'party_groups',
+            ledgerCollection: 'parties',
+            ledgerKind: 'party',
+            ledgerRole: isDebtors ? 'customer' : 'supplier',
+            ledgerLabel: isDebtors ? 'Customer' : 'Supplier / Party'
+        };
+    }
+    if (BANK_CASH_PRIMARY_KEYS.has(rootKey)) {
+        return {
+            primaryKey: rootKey,
+            primaryGroup: cls?.primaryGroup || nameOrParent,
+            detectedType: label || 'Bank / Cash',
+            category: 'bank_cash',
+            groupCollection: 'skip',
+            groupSaveTarget: 'skip',
+            ledgerCollection: 'accounts',
+            ledgerKind: 'account',
+            ledgerRole: '',
+            ledgerLabel: label || 'Bank / Cash'
+        };
+    }
+    if (rootKey === 'capitalaccount') {
+        return {
+            primaryKey: rootKey,
+            primaryGroup: cls?.primaryGroup || nameOrParent,
+            detectedType: label || 'Capital Account',
+            category: 'capital',
+            groupCollection: 'skip',
+            groupSaveTarget: 'skip',
+            ledgerCollection: 'capital_accounts',
+            ledgerKind: 'capital',
+            ledgerRole: '',
+            ledgerLabel: 'Capital Account'
+        };
+    }
+    if (ASSET_PRIMARY_KEYS.has(rootKey)) {
+        return {
+            primaryKey: rootKey,
+            primaryGroup: cls?.primaryGroup || nameOrParent,
+            detectedType: label || 'Asset',
+            category: 'asset',
+            groupCollection: 'skip',
+            groupSaveTarget: 'skip',
+            ledgerCollection: 'asset_accounts',
+            ledgerKind: 'asset',
+            ledgerRole: '',
+            ledgerLabel: label || 'Fixed Asset'
+        };
+    }
+    if (INCOME_PRIMARY_KEYS.has(rootKey)) {
+        return {
+            primaryKey: rootKey,
+            primaryGroup: cls?.primaryGroup || nameOrParent,
+            detectedType: label || 'Income',
+            category: 'income',
+            groupCollection: 'skip',
+            groupSaveTarget: 'skip',
+            ledgerCollection: 'income_accounts',
+            ledgerKind: 'income',
+            ledgerRole: '',
+            ledgerLabel: label || 'Income Account'
+        };
+    }
+    return null;
+};
+
+export function parseAllMastersXml(xmlText, options = {}) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
+    if (doc.getElementsByTagName('parsererror').length > 0) {
+        throw new Error('Invalid XML file: ' + doc.getElementsByTagName('parsererror')[0].textContent);
+    }
+
+    const groupMap = readTallyGroups(doc);
+    const currencyMap = readTallyCurrencies(doc);
+    const optionBase = String(options.baseCurrencySymbol || '').trim().toUpperCase();
+    let detectedBase = optionBase;
+    if (!detectedBase) {
+        for (const c of currencyMap.values()) {
+            if (c.baseCurrency) { detectedBase = c.baseCurrency; break; }
+        }
+    }
+
+    const readLeadingQty = (raw) => {
+        const s = String(raw || '').trim();
+        if (!s) return 0;
+        const m = s.match(/-?[0-9][0-9,]*(?:\.[0-9]+)?/);
+        return m ? Math.abs(tallyNum(m[0])) : 0;
+    };
+
+    const masters = [];
+
+    // 1) UNITS
+    const seenUnits = new Set();
+    Array.from(doc.getElementsByTagName('UNIT')).forEach(n => {
+        const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
+        const k = groupKey(name);
+        if (!name || !k || seenUnits.has(k)) return;
+        seenUnits.add(k);
+        masters.push({
+            id: `unit_${k}`,
+            section: 'units',
+            name,
+            symbol: name,
+            originalName: readXmlTag(n, 'ORIGINALNAME') || '',
+            parent: '',
+            originalParent: '',
+            detectedType: 'Unit of Measure',
+            collection: 'units',
+            saveTarget: 'units',
+            kind: 'unit',
+            groupLabel: 'Unit of Measure',
+            include: true,
+            needsReview: false,
+            issueType: '',
+            issues: []
+        });
+    });
+
+    // 2) ACCOUNT GROUPS (all expenses -> Indirect Expenses; all liabilities -> Party Groups)
+    const seenAccGroups = new Set();
+    groupMap.forEach((g) => {
+        const k = groupKey(g.name);
+        if (!k || k === 'primary' || seenAccGroups.has(k)) return;
+        seenAccGroups.add(k);
+        const rawParent = (g.parent || '').trim();
+        const parentKey = groupKey(rawParent);
+        const parentKnown = !rawParent || parentKey === 'primary' || groupMap.has(parentKey) || Boolean(TALLY_PRIMARY_GROUPS[parentKey]);
+        const info = classifyAllMastersGroup(g.name, groupMap);
+        const issues = [];
+        let collection = 'skip';
+        let saveTarget = 'skip';
+        let kind = 'party_group';
+        let groupLabel = info?.detectedType || 'Unmapped';
+        let treeRoot = info?.primaryGroup || '';
+        let include = false;
+        let issueType = '';
+
+        if (info?.category === 'expense') {
+            collection = 'expense_groups';
+            saveTarget = 'indirect_expense_groups';
+            kind = 'expense_group';
+            groupLabel = 'Indirect Expenses';
+            treeRoot = 'Indirect Expenses';
+            include = true;
+        } else if (info?.category === 'liability') {
+            collection = 'party_groups';
+            saveTarget = 'party_groups';
+            kind = 'party_group';
+            groupLabel = 'Customer / Party Group';
+            include = true;
+        } else {
+            issueType = 'unmapped_group';
+            issues.push(
+                info?.detectedType
+                    ? `Tally "${info.detectedType}" has no dedicated AccPro group collection — assign Party/Expense Group or keep skipped.`
+                    : `Could not detect Tally primary type for "${g.name}".`
+            );
+        }
+        if (!parentKnown) {
+            issueType = issueType || 'missing_parent';
+            issues.push(`Parent group "${rawParent}" is not present in this XML file.`);
+        }
+
+        masters.push({
+            id: `agrp_${k}`,
+            section: 'account_groups',
+            name: g.name,
+            parent: rawParent || 'Primary',
+            originalParent: rawParent || 'Primary',
+            treeRoot,
+            category: info?.category || 'other',
+            detectedType: info?.detectedType || (rawParent ? `Under: ${rawParent}` : 'Primary / Unknown'),
+            collection,
+            saveTarget,
+            kind,
+            groupLabel,
+            include,
+            needsReview: issues.length > 0,
+            issueType,
+            issues
+        });
+    });
+
+    // 3) STOCK GROUPS
+    const stockGroupNodes = Array.from(doc.getElementsByTagName('STOCKGROUP'));
+    const allStockGroupKeys = new Set();
+    stockGroupNodes.forEach(n => {
+        const nm = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
+        const k = groupKey(nm);
+        if (k) allStockGroupKeys.add(k);
+    });
+    const seenStockGroups = new Set();
+    stockGroupNodes.forEach(n => {
+        const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
+        const k = groupKey(name);
+        if (!name || !k || k === 'primary' || seenStockGroups.has(k)) return;
+        seenStockGroups.add(k);
+        const rawParent = (readXmlTag(n, 'PARENT') || '').trim();
+        const parentKey = groupKey(rawParent);
+        const parentKnown = !rawParent || parentKey === 'primary' || allStockGroupKeys.has(parentKey);
+        const issues = parentKnown ? [] : [`Parent stock group "${rawParent}" is not present in this XML file.`];
+        masters.push({
+            id: `sgrp_${k}`,
+            section: 'stock_groups',
+            name,
+            parent: rawParent || 'Primary',
+            originalParent: rawParent || 'Primary',
+            treeRoot: 'Primary',
+            detectedType: 'Stock Group',
+            collection: 'stock_groups',
+            saveTarget: 'stock_groups',
+            kind: 'stock_group',
+            groupLabel: 'Stock Group',
+            include: true,
+            needsReview: issues.length > 0,
+            issueType: issues.length > 0 ? 'missing_parent' : '',
+            issues
+        });
+    });
+
+    // 4) LEDGERS (preserve exact Tally group; all expenses -> Indirect Expenses; all liabilities -> Parties)
+    const ledgerNodes = Array.from(doc.getElementsByTagName('LEDGER'));
+    const seenLedgers = new Set();
+    ledgerNodes.forEach((n, idx) => {
+        const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
+        const k = groupKey(name);
+        if (!name || !k || seenLedgers.has(k)) return;
+        seenLedgers.add(k);
+
+        const parent = (readXmlTag(n, 'PARENT') || '').trim();
+        const info = classifyAllMastersGroup(parent, groupMap);
+        const fallback = mapLedgerParent(parent);
+        const collection = info?.ledgerCollection || fallback.collection;
+        const kind = info?.ledgerKind || fallback.kind;
+        const role = info?.ledgerRole || fallback.role || '';
+        const detectedType = info?.detectedType || fallback.label || 'Unknown';
+        const issues = [];
+        let issueType = '';
+        if (!info) {
+            issueType = 'unmapped_ledger';
+            issues.push(`Parent "${parent || '(none)'}" was not found in known Tally primary groups — verify target type.`);
+        }
+
+        const rawCurrency = String(readXmlTag(n, 'CURRENCYNAME') || '').trim().toUpperCase();
+        const obRaw = readXmlTag(n, 'OPENINGBALANCE');
+        const fx = parseTallyFxAmount(obRaw);
+        const ledgerCurrency = (fx.currency || rawCurrency || detectedBase || '').toUpperCase();
+        const effectiveBase = (fx.baseCurrency || detectedBase || '').toUpperCase();
+        const isForeign = Boolean(fx.isForeign || (ledgerCurrency && effectiveBase && ledgerCurrency !== effectiveBase));
+        let openingBalance = 0;
+        let openingBalanceForeign = 0;
+        let openingBalanceRate = 1;
+        let openingBalanceCurrency = ledgerCurrency || effectiveBase || '';
+        if (fx.isForeign) {
+            openingBalance = normalizeZero(-fx.base);
+            openingBalanceForeign = normalizeZero(-fx.foreign);
+            openingBalanceRate = fx.rate > 0 ? fx.rate : 1;
+            openingBalanceCurrency = fx.currency || ledgerCurrency;
+        } else {
+            const plainVal = normalizeZero(-fx.base);
+            openingBalance = plainVal;
+            if (isForeign && plainVal !== 0) {
+                const currInfo = currencyMap.get(ledgerCurrency);
+                openingBalanceForeign = plainVal;
+                openingBalanceRate = currInfo?.rate > 0 ? currInfo.rate : 1;
+                openingBalanceCurrency = ledgerCurrency;
+            }
+        }
+
+        masters.push({
+            id: `ldg_${k}_${idx}`,
+            section: 'ledgers',
+            name,
+            parent: parent || 'Primary',
+            originalParent: parent || 'Primary',
+            group: parent || 'Primary',
+            category: info?.category || 'other',
+            detectedType,
+            currency: ledgerCurrency,
+            openingBalance,
+            openingBalanceForeign,
+            openingBalanceCurrency,
+            openingBalanceRate,
+            isForeignOpening: Boolean(isForeign && (openingBalance !== 0 || openingBalanceForeign !== 0)),
+            baseCurrency: effectiveBase,
+            collection,
+            saveTarget: collection,
+            kind,
+            role,
+            groupLabel: info?.ledgerLabel || fallback.label,
+            include: true,
+            needsReview: issues.length > 0,
+            issueType,
+            issues
+        });
+    });
+
+    // 5) STOCK ITEMS
+    const stockItemNodes = Array.from(doc.getElementsByTagName('STOCKITEM'));
+    const seenItems = new Set();
+    stockItemNodes.forEach((n, idx) => {
+        const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
+        const k = groupKey(name);
+        if (!name || !k || seenItems.has(k)) return;
+        seenItems.add(k);
+
+        let openingQty = readLeadingQty(readXmlTag(n, 'OPENINGBALANCE'));
+        const rateFx = parseTallyFxRate(readXmlTag(n, 'OPENINGRATE'));
+        const valFx = parseTallyFxAmount(readXmlTag(n, 'OPENINGVALUE'));
+        let openingRate = Math.abs(rateFx.base);
+        let openingValue = Math.abs(valFx.base);
+        let openingBalanceForeign = valFx.isForeign ? Math.abs(valFx.foreign) : 0;
+        let openingBalanceRate = valFx.isForeign ? (valFx.rate > 0 ? valFx.rate : 1) : (rateFx.isForeign && rateFx.rate > 0 ? rateFx.rate : 1);
+        let rawCurrency = String(readXmlTag(n, 'CURRENCYNAME') || valFx.currency || '').trim().toUpperCase();
+        let effectiveBase = (valFx.baseCurrency || detectedBase || '').toUpperCase();
+        let isForeign = Boolean(valFx.isForeign || rateFx.isForeign || (rawCurrency && effectiveBase && rawCurrency !== effectiveBase));
+
+        if (openingQty === 0 && openingValue === 0) {
+            Array.from(n.getElementsByTagName('BATCHALLOCATIONS.LIST')).forEach(b => {
+                openingQty += readLeadingQty(readXmlTag(b, 'OPENINGBALANCE'));
+                const bValFx = parseTallyFxAmount(readXmlTag(b, 'OPENINGVALUE'));
+                const bRateFx = parseTallyFxRate(readXmlTag(b, 'OPENINGRATE'));
+                openingValue += Math.abs(bValFx.base);
+                if (bValFx.isForeign) {
+                    isForeign = true;
+                    openingBalanceForeign += Math.abs(bValFx.foreign);
+                    if (bValFx.rate > 0) openingBalanceRate = bValFx.rate;
+                    if (!rawCurrency && bValFx.currency) rawCurrency = bValFx.currency;
+                    if (!effectiveBase && bValFx.baseCurrency) effectiveBase = bValFx.baseCurrency;
+                }
+                if (openingRate === 0 && bRateFx.base) openingRate = Math.abs(bRateFx.base);
+            });
+        }
+        openingQty = normalizeZero(openingQty);
+        openingValue = normalizeZero(openingValue);
+        openingRate = normalizeZero(openingRate);
+        if (openingValue === 0 && openingQty > 0 && openingRate > 0) openingValue = normalizeZero(openingQty * openingRate);
+        else if (openingRate === 0 && openingQty > 0 && openingValue > 0) openingRate = normalizeZero(openingValue / openingQty);
+
+        const itemCurrency = (rawCurrency || effectiveBase || '').toUpperCase();
+        const itemGroup = (readXmlTag(n, 'PARENT') || 'Primary').trim();
+        masters.push({
+            id: `itm_${k}_${idx}`,
+            section: 'stock_items',
+            name,
+            group: itemGroup,
+            parent: itemGroup,
+            originalParent: itemGroup,
+            unit: (readXmlTag(n, 'BASEUNITS') || '').trim(),
+            altUnit: (readXmlTag(n, 'ADDITIONALUNITS') || '').trim(),
+            openingQty,
+            openingRate,
+            openingValue,
+            openingBalance: openingValue,
+            currency: itemCurrency,
+            openingBalanceCurrency: itemCurrency || effectiveBase || '',
+            openingBalanceForeign: normalizeZero(openingBalanceForeign),
+            openingBalanceRate,
+            isForeignOpening: Boolean(isForeign && (openingValue !== 0 || openingBalanceForeign !== 0)),
+            baseCurrency: effectiveBase,
+            detectedType: 'Stock Item',
+            kind: 'product',
+            collection: 'products',
+            saveTarget: 'products',
+            groupLabel: 'Stock Item',
+            include: true,
+            needsReview: false,
+            issueType: '',
+            issues: []
+        });
+    });
+
+    if (!masters.length) throw new Error('No Tally master records (<GROUP>, <LEDGER>, <STOCKGROUP>, <STOCKITEM>, <UNIT>) found in this XML.');
+
+    const counts = {};
+    masters.forEach(m => { if (m.include && m.collection !== 'skip') counts[m.collection] = (counts[m.collection] || 0) + 1; });
+
+    return {
+        formatType: 'tally_all_masters',
+        masters,
+        total: masters.length,
+        unitCount: masters.filter(m => m.section === 'units').length,
+        accountGroupCount: masters.filter(m => m.section === 'account_groups').length,
+        stockGroupCount: masters.filter(m => m.section === 'stock_groups').length,
+        ledgerCount: masters.filter(m => m.section === 'ledgers').length,
+        stockItemCount: masters.filter(m => m.section === 'stock_items').length,
+        openingBalanceCount: masters.filter(m => (m.section === 'ledgers' || m.section === 'stock_items') && (Number(m.openingBalance) !== 0 || Number(m.openingBalanceForeign) !== 0 || Number(m.openingQty) > 0)).length,
+        foreignOpeningCount: masters.filter(m => m.isForeignOpening).length,
+        issueCount: masters.filter(m => m.needsReview).length,
+        baseCurrency: detectedBase,
+        counts
+    };
+}
+
 export function parseAccountGroupsXml(xmlText) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
@@ -4111,9 +4561,9 @@ async function runBulkImportMasters(masters, context = {}) {
     const byCollection = {};
     masters.forEach(m => { (byCollection[m.collection] = byCollection[m.collection] || []).push(m); });
 
-    // Groups must exist before the ledgers/items that point at them.
+    // 1) Groups and units must exist before the ledgers/items that point at them.
     const collectionOrder = Object.keys(byCollection).sort((a, b) => {
-        const rank = (c) => (c.endsWith('_groups') ? 0 : 1);
+        const rank = (c) => (c === 'units' || c.endsWith('_groups') ? 0 : 1);
         return rank(a) - rank(b);
     });
 

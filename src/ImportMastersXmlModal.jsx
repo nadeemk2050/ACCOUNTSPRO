@@ -221,6 +221,22 @@ export default function ImportMastersXmlModal({
                         updated.groupLabel = 'Direct Expenses';
                         updated.treeRoot = 'Direct Expenses';
                         updated.include = true;
+                    } else if (patch.saveTarget === 'cash_bank_groups') {
+                        updated.collection = 'skip';
+                        updated.groupLabel = 'Cash & Bank Accounts';
+                        updated.include = false;
+                    } else if (patch.saveTarget === 'income_groups') {
+                        updated.collection = 'skip';
+                        updated.groupLabel = 'Income Accounts';
+                        updated.include = false;
+                    } else if (patch.saveTarget === 'capital_groups') {
+                        updated.collection = 'skip';
+                        updated.groupLabel = 'Capital Accounts';
+                        updated.include = false;
+                    } else if (patch.saveTarget === 'asset_groups') {
+                        updated.collection = 'skip';
+                        updated.groupLabel = 'Fixed Assets';
+                        updated.include = false;
                     } else if (patch.saveTarget === 'stock_groups') {
                         updated.collection = 'stock_groups';
                         updated.kind = 'stock_group';
@@ -647,6 +663,10 @@ export default function ImportMastersXmlModal({
                                                                 <option value="party_groups">Customer / Supplier Groups</option>
                                                                 <option value="indirect_expense_groups">Indirect Expenses</option>
                                                                 <option value="direct_expense_groups">Direct Expenses</option>
+                                                                <option value="cash_bank_groups">Cash & Bank Accounts</option>
+                                                                <option value="income_groups">Income Accounts</option>
+                                                                <option value="capital_groups">Capital Accounts</option>
+                                                                <option value="asset_groups">Fixed Assets</option>
                                                                 <option value="skip">Skip (do not import)</option>
                                                             </>
                                                         )}

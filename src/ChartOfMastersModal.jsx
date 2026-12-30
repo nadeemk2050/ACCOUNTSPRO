@@ -686,6 +686,12 @@ const ChartOfMastersModal = ({
         const missing = fields.find(f => f.required && !String(editForm[f.key] ?? '').trim());
         if (missing) { setRowMsg({ type: 'error', text: `${missing.label} is required.` }); return; }
 
+        // If the user selected a new account type, move + save all edited fields in one step.
+        if (MOVE_SOURCE_TYPE[activeTab] && moveType) {
+            await moveRow(item);
+            return;
+        }
+
         setSavingRow(true);
         setRowMsg(null);
         try {
@@ -2462,14 +2468,16 @@ const ChartOfMastersModal = ({
                                                                                     )}
 
                                                                                     <div className="flex flex-wrap items-center gap-2 mt-3">
-                                                                                        <button
-                                                                                            onClick={() => saveRow(item)}
-                                                                                            disabled={savingRow}
-                                                                                            className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-3 py-1.5 rounded-lg text-xs font-bold"
-                                                                                        >
-                                                                                            {savingRow ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-                                                                                            Save
-                                                                                        </button>
+                                                                                        {!MOVE_SOURCE_TYPE[activeTab] && (
+                                                                                            <button
+                                                                                                onClick={() => saveRow(item)}
+                                                                                                disabled={savingRow}
+                                                                                                className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white px-3 py-1.5 rounded-lg text-xs font-bold"
+                                                                                            >
+                                                                                                {savingRow ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                                                                                                Save
+                                                                                            </button>
+                                                                                        )}
                                                                                         <button
                                                                                             onClick={cancelRowEdit}
                                                                                             className="flex items-center gap-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-bold"
@@ -2492,23 +2500,25 @@ const ChartOfMastersModal = ({
                                                                                                     Current Type: {currentTab?.label || '-'}
                                                                                                 </span>
                                                                                                 <ArrowRightLeft size={13} className="text-orange-600" />
-                                                                                                <span className="text-[10px] font-black uppercase text-orange-700">Move to</span>
+                                                                                                <span className="text-[10px] font-black uppercase text-orange-700">Change Type</span>
                                                                                                 <select
                                                                                                     value={moveType}
                                                                                                     onChange={(e) => setMoveType(e.target.value)}
                                                                                                     className="text-xs border border-orange-300 rounded px-1.5 py-1 font-bold text-orange-900 bg-white"
                                                                                                 >
-                                                                                                    <option value="">Select New Type...</option>
+                                                                                                    <option value="">Keep Current Type...</option>
                                                                                                     {MOVE_TARGETS.filter(t => t.value !== MOVE_SOURCE_TYPE[activeTab]).map(t => (
                                                                                                         <option key={t.value} value={t.value}>{t.label}</option>
                                                                                                     ))}
                                                                                                 </select>
                                                                                                 <button
-                                                                                                    onClick={() => moveRow(item)}
+                                                                                                    onClick={() => saveRow(item)}
                                                                                                     disabled={savingRow}
-                                                                                                    className="bg-orange-600 hover:bg-orange-700 disabled:opacity-60 text-white px-2.5 py-1 rounded text-xs font-bold"
+                                                                                                    className={`flex items-center gap-1.5 disabled:opacity-60 text-white px-3 py-1 rounded text-xs font-bold whitespace-nowrap ${moveType ? 'bg-orange-600 hover:bg-orange-700' : 'bg-emerald-600 hover:bg-emerald-700'}`}
+                                                                                                    title="Save changes and move to the selected account type (if changed)"
                                                                                                 >
-                                                                                                    Move
+                                                                                                    {savingRow ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                                                                                                    Move / Save / Update
                                                                                                 </button>
                                                                                             </div>
                                                                                         )}
