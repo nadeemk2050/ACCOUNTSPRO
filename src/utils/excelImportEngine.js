@@ -1,4 +1,4 @@
-/**
+﻿/**
  * AccPro Enterprise Excel Import Engine & Validation Middleware
  * Implements Rules 1 through 7 for transactional vouchers:
  * - Rule 1: Duplicate Reference Mitigation
@@ -3630,6 +3630,169 @@ const normalizeZero = (n) => {
     return Object.is(v, -0) || v === 0 ? 0 : v;
 };
 
+export function parseAccountGroupsXml(xmlText) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
+    if (doc.getElementsByTagName('parsererror').length > 0) {
+        throw new Error('Invalid XML file: ' + doc.getElementsByTagName('parsererror')[0].textContent);
+    }
+    const groupMap = readTallyGroups(doc);
+    if (!groupMap.size) throw new Error('No <GROUP> master records found in this XML document.');
+
+    const masters = [];
+    const seenKeys = new Set();
+
+    groupMap.forEach((g) => {
+        const key = groupKey(g.name);
+        if (!key || key === 'primary' || seenKeys.has(key)) return;
+        seenKeys.add(key);
+
+        const rawParent = (g.parent || '').trim();
+        const parentKey = groupKey(rawParent);
+        const cls = classifyByGroupTree(g.name, groupMap);
+        const parentKnown = !rawParent
+            || parentKey === 'primary'
+            || groupMap.has(parentKey)
+            || Boolean(TALLY_PRIMARY_GROUPS[parentKey]);
+
+        const isPartyTree = cls?.collection === 'parties';
+        const isExpenseTree = cls?.collection === 'expenses' || cls?.collection === 'direct_expenses';
+        const issues = [];
+        let collection = '';
+        let saveTarget = '';
+        let kind = '';
+        let groupLabel = '';
+        let include = true;
+        let issueType = '';
+
+        if (isPartyTree) {
+            collection = 'party_groups';
+            saveTarget = 'party_groups';
+            kind = 'party_group';
+            groupLabel = 'Customer / Supplier Group';
+        } else if (isExpenseTree) {
+            const isDirect = cls?.collection === 'direct_expenses';
+            collection = 'expense_groups';
+            saveTarget = isDirect ? 'direct_expense_groups' : 'indirect_expense_groups';
+            kind = 'expense_group';
+            groupLabel = isDirect ? 'Direct Expenses' : 'Indirect Expenses';
+        } else {
+            // Other Tally trees (Bank, Cash, Assets, Capital, Income, etc.) do not have
+            // a dedicated group collection in AccPro — flag for Solution Centre review.
+            include = false;
+            collection = 'skip';
+            saveTarget = 'skip';
+            kind = 'party_group';
+            groupLabel = cls?.label || 'Unmapped Type';
+            issueType = 'unmapped_type';
+            issues.push(
+                cls?.label
+                    ? `Tally type "${cls.label}" has no dedicated AccPro group collection. Choose Party Group, Indirect Expenses, Direct Expenses, or keep Skipped.`
+                    : `Could not detect Tally primary type for "${g.name}". Choose a target group type or skip.`
+            );
+        }
+
+        if (!parentKnown) {
+            issueType = issueType || 'missing_parent';
+            issues.push(`Parent group "${rawParent}" is not present in this XML file.`);
+        }
+
+        masters.push({
+            id: `agrp_${key}`,
+            name: g.name,
+            parent: rawParent || 'Primary',
+            originalParent: rawParent || 'Primary',
+            treeRoot: cls?.primaryGroup || '',
+            detectedType: cls?.label || (rawParent ? `Under: ${rawParent}` : 'Unknown / Primary'),
+            detectedCollection: cls?.collection || '',
+            collection,
+            saveTarget,
+            kind,
+            groupLabel,
+            include,
+            needsReview: issues.length > 0,
+            issueType,
+            issues
+        });
+    });
+
+    const counts = {};
+    masters.forEach(m => {
+        if (m.include && m.collection && m.collection !== 'skip') {
+            counts[m.collection] = (counts[m.collection] || 0) + 1;
+        }
+    });
+
+    return {
+        formatType: 'tally_account_groups',
+        masters,
+        total: masters.length,
+        readyCount: masters.filter(m => !m.needsReview && m.include).length,
+        issueCount: masters.filter(m => m.needsReview).length,
+        counts
+    };
+}
+
+export function parseStockGroupsXml(xmlText) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
+    if (doc.getElementsByTagName('parsererror').length > 0) {
+        throw new Error('Invalid XML file: ' + doc.getElementsByTagName('parsererror')[0].textContent);
+    }
+    const groupNodes = Array.from(doc.getElementsByTagName('STOCKGROUP'));
+    if (!groupNodes.length) throw new Error('No <STOCKGROUP> master records found in this XML document.');
+
+    const allStockGroupKeys = new Set();
+    groupNodes.forEach(n => {
+        const nm = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
+        const k = groupKey(nm);
+        if (k) allStockGroupKeys.add(k);
+    });
+
+    const seenKeys = new Set();
+    const masters = [];
+
+    groupNodes.forEach(n => {
+        const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
+        const key = groupKey(name);
+        if (!name || key === 'primary' || seenKeys.has(key)) return;
+        seenKeys.add(key);
+
+        const rawParent = (readXmlTag(n, 'PARENT') || '').trim();
+        const parentKey = groupKey(rawParent);
+        const parentKnown = !rawParent || parentKey === 'primary' || allStockGroupKeys.has(parentKey);
+        const issues = [];
+        if (!parentKnown) {
+            issues.push(`Parent stock group "${rawParent}" is not present in this XML file.`);
+        }
+
+        masters.push({
+            id: `sgrp_${key}`,
+            name,
+            parent: rawParent || 'Primary',
+            originalParent: rawParent || 'Primary',
+            treeRoot: 'Primary',
+            detectedType: 'Stock Group',
+            collection: 'stock_groups',
+            kind: 'stock_group',
+            groupLabel: 'Stock Group',
+            include: true,
+            needsReview: issues.length > 0,
+            issueType: issues.length > 0 ? 'missing_parent' : '',
+            issues
+        });
+    });
+
+    return {
+        formatType: 'tally_stock_groups',
+        masters,
+        total: masters.length,
+        readyCount: masters.filter(m => !m.needsReview && m.include).length,
+        issueCount: masters.filter(m => m.needsReview).length,
+        counts: { stock_groups: masters.length }
+    };
+}
+
 export function parseLedgerMastersXml(xmlText, options = {}) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
@@ -3925,298 +4088,6 @@ function traceGroupChain(startName, groupMap, existingByKey = new Map()) {
     return { root, path: orderedPath.join(' → '), depth, hasCycle };
 }
 
-/**
- * Parses Tally <GROUP> masters for "Import Account Master Groups from XML".
- * Classifies every group by its Tally primary-group ancestry, maps it to its
- * AccPro target collection (party_groups / expense_groups), and collects any
- * warnings/errors (unmapped type, missing parent, circular reference, duplicates)
- * so they can be reviewed and fixed in the Solution Centre before importing.
- */
-export function parseAccountGroupsXml(xmlText, options = {}) {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
-    if (doc.getElementsByTagName('parsererror').length > 0) {
-        throw new Error('Invalid XML file: ' + doc.getElementsByTagName('parsererror')[0].textContent);
-    }
-    const groupNodes = Array.from(doc.getElementsByTagName('GROUP'));
-    if (!groupNodes.length) {
-        throw new Error('No <GROUP> master records found in this XML document. Export Groups or All Masters from Tally as XML.');
-    }
-
-    const existingPartyGroups = options.existingPartyGroups || [];
-    const existingExpenseGroups = options.existingExpenseGroups || [];
-    const existingByKey = new Map();
-    const existingPartyKeys = new Set();
-    const existingExpenseKeys = new Set();
-
-    existingPartyGroups.forEach(g => {
-        const nm = String(g?.name || '').trim();
-        const k = groupKey(nm);
-        if (!k) return;
-        existingPartyKeys.add(k);
-        existingByKey.set(k, { name: nm, parent: String(g?.parent || g?.treeRoot || '').trim(), collection: 'party_groups' });
-    });
-    existingExpenseGroups.forEach(g => {
-        const nm = String(g?.name || '').trim();
-        const k = groupKey(nm);
-        if (!k) return;
-        existingExpenseKeys.add(k);
-        if (!existingByKey.has(k)) {
-            existingByKey.set(k, { name: nm, parent: String(g?.parent || g?.treeRoot || '').trim(), collection: 'expense_groups' });
-        }
-    });
-
-    const groupMap = readTallyGroups(doc);
-    // Augment lookup with existing saved groups so sub-groups referencing already-imported parents resolve cleanly.
-    const combinedMap = new Map(existingByKey);
-    groupMap.forEach((v, k) => combinedMap.set(k, v));
-
-    const seenKeys = new Set();
-    const duplicateNames = [];
-    const rows = [];
-
-    groupNodes.forEach((n, idx) => {
-        const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
-        if (!name) return;
-        const key = groupKey(name);
-        if (key === 'primary') return;
-
-        const parentRaw = (readXmlTag(n, 'PARENT') || '').trim();
-        const isDuplicateInFile = seenKeys.has(key);
-        if (isDuplicateInFile) {
-            duplicateNames.push(name);
-            return;
-        }
-        seenKeys.add(key);
-
-        const chain = traceGroupChain(name, groupMap, existingByKey);
-        const directCls = TALLY_PRIMARY_GROUPS[key];
-        const treeCls = classifyByGroupTree(name, combinedMap);
-        const parentCls = parentRaw ? classifyByGroupTree(parentRaw, combinedMap) : null;
-        const cls = directCls || treeCls || parentCls;
-
-        // Determine AccPro target group collection
-        let targetCollection = 'skip';
-        let kind = '';
-        let groupTypeLabel = cls?.label || 'Unknown / Unmapped';
-        let treeRoot = cls?.primaryGroup || chain.root || parentRaw || '';
-        let isGroupTableSupported = false;
-
-        if (cls) {
-            if (cls.collection === 'parties') {
-                targetCollection = 'party_groups';
-                kind = 'party_group';
-                groupTypeLabel = cls.label === 'Customer' ? 'Customer Group (Sundry Debtors)' : 'Supplier Group (Sundry Creditors)';
-                isGroupTableSupported = true;
-            } else if (cls.collection === 'expenses' || cls.collection === 'direct_expenses') {
-                targetCollection = 'expense_groups';
-                kind = 'expense_group';
-                groupTypeLabel = cls.collection === 'direct_expenses' ? 'Direct Expense Group' : 'Indirect Expense Group';
-                isGroupTableSupported = true;
-            } else {
-                // Recognized Tally primary group (Cash, Bank, Liability, Capital, Asset, Income, Sales)
-                // AccPro stores these ledgers directly without a separate *_groups table.
-                targetCollection = 'non_group_collection';
-                kind = '';
-                groupTypeLabel = `${cls.label} (${cls.collection})`;
-                isGroupTableSupported = false;
-            }
-        }
-
-        // Check existing saved state
-        const existsInTarget =
-            (targetCollection === 'party_groups' && existingPartyKeys.has(key)) ||
-            (targetCollection === 'expense_groups' && existingExpenseKeys.has(key));
-        const existsAnywhere = existingPartyKeys.has(key) || existingExpenseKeys.has(key);
-
-        const issues = [];
-        if (chain.hasCycle) {
-            issues.push({
-                severity: 'ERROR',
-                code: 'CIRCULAR_PARENT',
-                message: `Circular parent reference detected involving "${name}" and "${parentRaw || name}".`
-            });
-        }
-        if (!cls) {
-            issues.push({
-                severity: 'ERROR',
-                code: 'UNMAPPED_TYPE',
-                message: `Could not detect a Tally primary group type for "${name}"${parentRaw ? ` (parent: "${parentRaw}")` : ' (no parent)'}. Choose a target group type in Solution Centre.`
-            });
-        }
-        if (parentRaw && groupKey(parentRaw) !== 'primary') {
-            const pKey = groupKey(parentRaw);
-            const parentKnown = Boolean(
-                groupMap.has(pKey) ||
-                existingByKey.has(pKey) ||
-                TALLY_PRIMARY_GROUPS[pKey]
-            );
-            if (!parentKnown) {
-                issues.push({
-                    severity: 'WARNING',
-                    code: 'MISSING_PARENT',
-                    message: `Parent group "${parentRaw}" is not in this XML file and not found in saved groups.`
-                });
-            }
-        }
-
-        rows.push({
-            id: `AG_${idx}_${key}`,
-            name,
-            parent: parentRaw || treeRoot || 'Primary',
-            originalParent: parentRaw,
-            treeRoot,
-            path: chain.path || name,
-            depth: chain.depth,
-            detectedPrimary: cls?.primaryGroup || cls?.label || '',
-            detectedCollection: cls?.collection || '',
-            groupTypeLabel,
-            targetCollection,
-            collection: isGroupTableSupported ? targetCollection : '',
-            kind,
-            groupLabel: groupTypeLabel,
-            isGroupTableSupported,
-            alreadyExists: existsInTarget || (!isGroupTableSupported && existsAnywhere),
-            issues,
-            skippedByUser: false
-        });
-    });
-
-    // Sort by depth ascending so parent groups are always created before sub-groups.
-    rows.sort((a, b) => (a.depth - b.depth) || a.name.localeCompare(b.name));
-
-    const counts = {};
-    rows.forEach(r => {
-        if (r.isGroupTableSupported && !r.alreadyExists) {
-            counts[r.targetCollection] = (counts[r.targetCollection] || 0) + 1;
-        }
-    });
-
-    return {
-        formatType: 'tally_account_groups',
-        rows,
-        total: rows.length,
-        duplicateCount: duplicateNames.length,
-        duplicateNames,
-        readyCount: rows.filter(r => r.isGroupTableSupported && !r.alreadyExists && r.issues.length === 0).length,
-        issueCount: rows.filter(r => r.issues.length > 0).length,
-        existingCount: rows.filter(r => r.alreadyExists).length,
-        nonGroupCount: rows.filter(r => !r.isGroupTableSupported && r.targetCollection === 'non_group_collection').length,
-        counts
-    };
-}
-
-/**
- * Parses Tally <STOCKGROUP> masters for "Import Stock Master Groups from XML".
- * Builds full parent-child hierarchy, detects circular references, missing parents,
- * duplicates, and already-existing stock groups for preview & Solution Centre review.
- */
-export function parseStockGroupsXml(xmlText, options = {}) {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(sanitizeTallyXml(xmlText), 'text/xml');
-    if (doc.getElementsByTagName('parsererror').length > 0) {
-        throw new Error('Invalid XML file: ' + doc.getElementsByTagName('parsererror')[0].textContent);
-    }
-    const groupNodes = Array.from(doc.getElementsByTagName('STOCKGROUP'));
-    if (!groupNodes.length) {
-        throw new Error('No <STOCKGROUP> master records found in this XML document. Export Stock Groups or All Inventory Masters from Tally as XML.');
-    }
-
-    const existingStockGroups = options.existingStockGroups || [];
-    const existingByKey = new Map();
-    const existingKeys = new Set();
-
-    existingStockGroups.forEach(g => {
-        const nm = String(g?.name || '').trim();
-        const k = groupKey(nm);
-        if (!k) return;
-        existingKeys.add(k);
-        existingByKey.set(k, { name: nm, parent: String(g?.parent || 'Primary').trim() });
-    });
-
-    const groupMap = new Map();
-    groupNodes.forEach(n => {
-        const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
-        const key = groupKey(name);
-        if (!name || key === 'primary' || groupMap.has(key)) return;
-        groupMap.set(key, { name, parent: (readXmlTag(n, 'PARENT') || 'Primary').trim() || 'Primary' });
-    });
-
-    const seenKeys = new Set();
-    const duplicateNames = [];
-    const rows = [];
-
-    groupNodes.forEach((n, idx) => {
-        const name = (n.getAttribute('NAME') || readXmlTag(n, 'NAME') || '').trim();
-        if (!name) return;
-        const key = groupKey(name);
-        if (key === 'primary') return;
-
-        if (seenKeys.has(key)) {
-            duplicateNames.push(name);
-            return;
-        }
-        seenKeys.add(key);
-
-        const parentRaw = (readXmlTag(n, 'PARENT') || 'Primary').trim() || 'Primary';
-        const chain = traceGroupChain(name, groupMap, existingByKey);
-        const alreadyExists = existingKeys.has(key);
-
-        const issues = [];
-        if (chain.hasCycle) {
-            issues.push({
-                severity: 'ERROR',
-                code: 'CIRCULAR_PARENT',
-                message: `Circular parent reference detected involving "${name}" and "${parentRaw}".`
-            });
-        }
-        const pKey = groupKey(parentRaw);
-        if (parentRaw && pKey !== 'primary' && !groupMap.has(pKey) && !existingByKey.has(pKey)) {
-            issues.push({
-                severity: 'WARNING',
-                code: 'MISSING_PARENT',
-                message: `Parent stock group "${parentRaw}" is not in this XML file and not found in saved stock groups.`
-            });
-        }
-
-        rows.push({
-            id: `SG_${idx}_${key}`,
-            name,
-            parent: parentRaw,
-            originalParent: parentRaw,
-            treeRoot: chain.root || 'Primary',
-            path: chain.path || name,
-            depth: chain.depth,
-            detectedPrimary: chain.root || 'Primary',
-            detectedCollection: 'stock_groups',
-            groupTypeLabel: 'Stock Group',
-            targetCollection: 'stock_groups',
-            collection: 'stock_groups',
-            kind: 'stock_group',
-            groupLabel: 'Stock Group',
-            isGroupTableSupported: true,
-            alreadyExists,
-            issues,
-            skippedByUser: false
-        });
-    });
-
-    // Sort by depth ascending so parent stock groups are always created before sub-groups.
-    rows.sort((a, b) => (a.depth - b.depth) || a.name.localeCompare(b.name));
-
-    return {
-        formatType: 'tally_stock_groups',
-        rows,
-        total: rows.length,
-        duplicateCount: duplicateNames.length,
-        duplicateNames,
-        readyCount: rows.filter(r => !r.alreadyExists && r.issues.length === 0).length,
-        issueCount: rows.filter(r => r.issues.length > 0).length,
-        existingCount: rows.filter(r => r.alreadyExists).length,
-        nonGroupCount: 0,
-        counts: { stock_groups: rows.filter(r => !r.alreadyExists).length }
-    };
-}
 
 /** Bulk-create Tally masters, skipping names that already exist (case/space-insensitive). */
 export async function bulkImportMasters(masters, context = {}) {

@@ -15749,7 +15749,7 @@ export default function App() {
 
             {getModalState('import_account_groups_xml').isOpen && (
             <Suspense fallback={null}>
-            <ImportMasterGroupsXmlModal
+            <ImportMastersXmlModal
                 isOpen={true}
                 mode="account_groups"
                 onClose={handleCloseModal}
@@ -15757,8 +15757,23 @@ export default function App() {
                 user={user}
                 dataOwnerId={dataOwnerId}
                 effectiveName={effectiveName}
-                existingPartyGroups={partyGroups}
-                existingExpenseGroups={expenseGroups}
+                currencySymbol={currencySymbol}
+                showToast={setToast}
+            />
+            </Suspense>
+            )}
+
+            {getModalState('import_stock_groups_xml').isOpen && (
+            <Suspense fallback={null}>
+            <ImportMastersXmlModal
+                isOpen={true}
+                mode="stock_groups"
+                onClose={handleCloseModal}
+                onBack={handleModalBack}
+                user={user}
+                dataOwnerId={dataOwnerId}
+                effectiveName={effectiveName}
+                currencySymbol={currencySymbol}
                 showToast={setToast}
             />
             </Suspense>
@@ -15775,22 +15790,6 @@ export default function App() {
                 dataOwnerId={dataOwnerId}
                 effectiveName={effectiveName}
                 currencySymbol={currencySymbol}
-                showToast={setToast}
-            />
-            </Suspense>
-            )}
-
-            {getModalState('import_stock_groups_xml').isOpen && (
-            <Suspense fallback={null}>
-            <ImportMasterGroupsXmlModal
-                isOpen={true}
-                mode="stock_groups"
-                onClose={handleCloseModal}
-                onBack={handleModalBack}
-                user={user}
-                dataOwnerId={dataOwnerId}
-                effectiveName={effectiveName}
-                existingStockGroups={stockGroups}
                 showToast={setToast}
             />
             </Suspense>
