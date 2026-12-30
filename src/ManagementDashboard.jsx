@@ -68,7 +68,9 @@ const ManagementDashboard = ({
     onImportSalesXml,
     onImportStockJournalXml,
     onImportDayBookXml,
+    onImportAccountGroupsXml,
     onImportAccountsMastersXml,
+    onImportStockGroupsXml,
     onImportStockMastersXml,
     onShowBackupLog,
     functions,
@@ -2182,10 +2184,24 @@ const ManagementDashboard = ({
                                             icon={<FileSpreadsheet />}
                                         />
                                         <ActionCard
+                                            title="IMPORT ACCOUNT MASTER GROUPS (XML)"
+                                            desc="Account & ledger groups from Tally XML — preview group type, target collection & fix errors in Solution Centre."
+                                            onClick={onImportAccountGroupsXml}
+                                            color="purple"
+                                            icon={<FileSpreadsheet />}
+                                        />
+                                        <ActionCard
                                             title="IMPORT MASTERS OF ACCOUNTS FROM XML"
                                             desc="Ledgers from Tally XML — customers, suppliers, bank/cash, expenses, income and capital."
                                             onClick={onImportAccountsMastersXml}
                                             color="green"
+                                            icon={<FileSpreadsheet />}
+                                        />
+                                        <ActionCard
+                                            title="IMPORT STOCK MASTER GROUPS (XML)"
+                                            desc="Stock groups from Tally XML — preview parent hierarchy, fix missing parents or cycles in Solution Centre."
+                                            onClick={onImportStockGroupsXml}
+                                            color="blue"
                                             icon={<FileSpreadsheet />}
                                         />
                                         <ActionCard

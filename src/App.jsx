@@ -163,6 +163,7 @@ const ImportJournalExcelModal = lazy(() => import('./ImportJournalExcelModal.jsx
 const ImportPurchaseExcelModal = lazy(() => import('./ImportPurchaseExcelModal.jsx'));
 const ImportDayBookXmlModal = lazy(() => import('./ImportDayBookXmlModal.jsx'));
 const ImportMastersXmlModal = lazy(() => import('./ImportMastersXmlModal.jsx'));
+const ImportMasterGroupsXmlModal = lazy(() => import('./ImportMasterGroupsXmlModal.jsx'));
 const V201VerifyReportModal = lazy(() => import('./V201VerifyReportModal.jsx'));
 const V311ReportModal = lazy(() => import('./V311ReportModal.jsx'));
 const BackupHistoryModal = lazy(() => import('./BackupHistoryModal.jsx'));
@@ -12128,6 +12129,7 @@ export default function App() {
                 () => import('./ImportPurchaseExcelModal.jsx'),
                 () => import('./ImportDayBookXmlModal.jsx'),
                 () => import('./ImportMastersXmlModal.jsx'),
+                () => import('./ImportMasterGroupsXmlModal.jsx'),
                 () => import('./V201VerifyReportModal.jsx'),
                 () => import('./V311ReportModal.jsx'),
                 () => import('./BackupHistoryModal.jsx')
@@ -15421,7 +15423,9 @@ export default function App() {
                     onImportSalesXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_sales_xml'); }}
                     onImportStockJournalXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_stock_journal_xml'); }}
                     onImportDayBookXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_daybook_xml'); }}
+                    onImportAccountGroupsXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_account_groups_xml'); }}
                     onImportAccountsMastersXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_accounts_masters_xml'); }}
+                    onImportStockGroupsXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_stock_groups_xml'); }}
                     onImportStockMastersXml={() => { setModalStack(s => [...s, 'management']); setActiveModal('import_stock_masters_xml'); }}
                     onShowBackupLog={() => { setModalStack(s => [...s, 'management']); setActiveModal('backup_log'); }}
                     onChangePassword={handleChangePassword}
@@ -15743,6 +15747,23 @@ export default function App() {
             </Suspense>
             )}
 
+            {getModalState('import_account_groups_xml').isOpen && (
+            <Suspense fallback={null}>
+            <ImportMasterGroupsXmlModal
+                isOpen={true}
+                mode="account_groups"
+                onClose={handleCloseModal}
+                onBack={handleModalBack}
+                user={user}
+                dataOwnerId={dataOwnerId}
+                effectiveName={effectiveName}
+                existingPartyGroups={partyGroups}
+                existingExpenseGroups={expenseGroups}
+                showToast={setToast}
+            />
+            </Suspense>
+            )}
+
             {getModalState('import_accounts_masters_xml').isOpen && (
             <Suspense fallback={null}>
             <ImportMastersXmlModal
@@ -15754,6 +15775,22 @@ export default function App() {
                 dataOwnerId={dataOwnerId}
                 effectiveName={effectiveName}
                 currencySymbol={currencySymbol}
+                showToast={setToast}
+            />
+            </Suspense>
+            )}
+
+            {getModalState('import_stock_groups_xml').isOpen && (
+            <Suspense fallback={null}>
+            <ImportMasterGroupsXmlModal
+                isOpen={true}
+                mode="stock_groups"
+                onClose={handleCloseModal}
+                onBack={handleModalBack}
+                user={user}
+                dataOwnerId={dataOwnerId}
+                effectiveName={effectiveName}
+                existingStockGroups={stockGroups}
                 showToast={setToast}
             />
             </Suspense>
