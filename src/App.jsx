@@ -9847,6 +9847,7 @@ export default function App() {
                     targets.push({ col: 'parties', field: 'group' });
                 } else if (collectionName === 'expense_groups') {
                     targets.push({ col: 'expenses', field: 'group' });
+                    targets.push({ col: 'direct_expenses', field: 'group' });
                 }
 
                 if (targets.length > 0) {
@@ -9877,6 +9878,107 @@ export default function App() {
             console.error(e);
             setToast({ type: 'error', title: 'Update Failed', message: e.message });
         }
+    };
+
+    const getRegisterEditConfig = (ledgerCollection, groupCollection = null) => {
+        const groupOptions = groupCollection === 'party_groups'
+            ? mergeGroupNames(partyGroups, parties)
+            : groupCollection === 'expense_groups'
+                ? mergeGroupNames(expenseGroups, [...(expenses || []), ...(directExpenseAccounts || [])])
+                : [];
+
+        const onSaveLedger = async ({ id, oldName, newName, newGroup }) => {
+            const trimmedName = String(newName || '').trim();
+            if (!trimmedName) throw new Error('Name is required.');
+
+            if (normalizeMasterName(trimmedName) !== normalizeMasterName(oldName)) {
+                let duplicateCategory = checkAccountNameDuplicate(trimmedName, id);
+                if (duplicateCategory && String(duplicateCategory).startsWith('~')) {
+                    const similar = String(duplicateCategory).slice(1).trim();
+                    const proceed = await confirmAction(`A very similar master already exists → ${similar}.\n\n"${trimmedName}" looks like the same master (only a typo / spacing difference).\n\nSave anyway?`);
+                    if (!proceed) return false;
+                    duplicateCategory = null;
+                }
+                if (duplicateCategory) {
+                    throw new Error(`Duplicate name: "${trimmedName}" is already used in ${duplicateCategory}.`);
+                }
+            }
+
+            const updates = {
+                name: trimmedName,
+                name_lowercase: trimmedName.toLowerCase()
+            };
+            if (groupCollection) {
+                const rawG = String(newGroup || '').trim();
+                updates.group = (!rawG || rawG.toLowerCase() === 'primary') ? 'Primary' : rawG;
+            }
+            await handleMasterUpdate(ledgerCollection, id, updates);
+            return true;
+        };
+
+        const onSaveGroup = async ({ oldName, newName }) => {
+            if (!groupCollection) throw new Error('This register does not use editable groups.');
+            const trimmedName = String(newName || '').trim();
+            if (!trimmedName) throw new Error('Group name is required.');
+            if (trimmedName.toLowerCase() === 'primary') throw new Error('"Primary" is a reserved group name.');
+            if (trimmedName === oldName) return true;
+
+            const targetUid = dataOwnerId || user?.uid;
+            if (!targetUid) throw new Error('Session expired. Please login again.');
+
+            const groupDocs = groupCollection === 'party_groups' ? partyGroups : expenseGroups;
+            const existingDoc = (groupDocs || []).find(g => normalizeMasterName(g?.name) === normalizeMasterName(oldName));
+
+            if (normalizeMasterName(trimmedName) !== normalizeMasterName(oldName)) {
+                let duplicateCategory = checkAccountNameDuplicate(trimmedName, existingDoc?.id || null);
+                if (duplicateCategory && String(duplicateCategory).startsWith('~')) {
+                    const similar = String(duplicateCategory).slice(1).trim();
+                    const proceed = await confirmAction(`A very similar master already exists → ${similar}.\n\n"${trimmedName}" looks like the same group (only a typo / spacing difference).\n\nRename anyway?`);
+                    if (!proceed) return false;
+                    duplicateCategory = null;
+                }
+                if (duplicateCategory) {
+                    throw new Error(`Duplicate name: "${trimmedName}" is already used in ${duplicateCategory}.`);
+                }
+            }
+
+            if (existingDoc) {
+                await handleMasterUpdate(groupCollection, existingDoc.id, {
+                    name: trimmedName,
+                    name_lowercase: trimmedName.toLowerCase()
+                });
+            } else {
+                const targetCols = groupCollection === 'party_groups' ? ['parties'] : ['expenses', 'direct_expenses'];
+                for (const colName of targetCols) {
+                    const q = query(collection(db, colName), where('userId', '==', targetUid), where('group', '==', oldName));
+                    const qSnap = await getDocs(q);
+                    if (!qSnap.empty) {
+                        let batch = writeBatch(db);
+                        let count = 0;
+                        for (const d of qSnap.docs) {
+                            batch.update(d.ref, { group: trimmedName });
+                            count++;
+                            if (count >= 400) {
+                                await batch.commit();
+                                batch = writeBatch(db);
+                                count = 0;
+                            }
+                        }
+                        if (count > 0) await batch.commit();
+                    }
+                }
+                setToast({ type: 'success', title: 'Group Renamed', message: `Updated group "${oldName}" to "${trimmedName}".` });
+            }
+            return true;
+        };
+
+        return {
+            ledgerCollection,
+            groupCollection,
+            groupOptions,
+            onSaveLedger,
+            onSaveGroup
+        };
     };
 
     // ===========================================================================
@@ -14616,6 +14718,7 @@ export default function App() {
                 dataOwnerId={dataOwnerId}
                 onItemClick={handleAccountItemClick}
                 currencySymbol={currencySymbol}
+                registerEditConfig={getRegisterEditConfig('accounts')}
             />
 
             {/* 2. RECEIVABLES (Debtors) */}
@@ -14636,6 +14739,7 @@ export default function App() {
                 onItemClick={handlePartyItemClick}
                 currencySymbol={currencySymbol}
                 hideF1Detl={true}
+                registerEditConfig={getRegisterEditConfig('parties', 'party_groups')}
             />
 
             {/* 3. PAYABLES (Creditors) */}
@@ -14656,6 +14760,7 @@ export default function App() {
                 onItemClick={handlePartyItemClick}
                 currencySymbol={currencySymbol}
                 hideF1Detl={true}
+                registerEditConfig={getRegisterEditConfig('parties', 'party_groups')}
             />
 
             {/* --- CUSTOMERS REGISTER (Ledger closing balances by date) --- */}
@@ -14675,6 +14780,7 @@ export default function App() {
                 currencySymbol={currencySymbol}
                 hideF1Detl={true}
                 hideDateTabs={true}
+                registerEditConfig={getRegisterEditConfig('parties', 'party_groups')}
             />
 
             {/* --- CASHIER REGISTER (Cash/Bank by date) --- */}
@@ -14694,6 +14800,7 @@ export default function App() {
                 currencySymbol={currencySymbol}
                 hideF1Detl={true}
                 hideDateTabs={true}
+                registerEditConfig={getRegisterEditConfig('accounts')}
             />
 
             {/* --- PAYMENT VOUCHERS REGISTER --- */}
@@ -15146,6 +15253,7 @@ export default function App() {
                     setActiveModal('ledgers');
                 }}
                 currencySymbol={currencySymbol}
+                registerEditConfig={getRegisterEditConfig('capital_accounts')}
             />
 
             {/* --- ASSETS REGISTER (Ledger closing balances by date) --- */}
@@ -15174,6 +15282,7 @@ export default function App() {
                     setActiveModal('ledgers');
                 }}
                 currencySymbol={currencySymbol}
+                registerEditConfig={getRegisterEditConfig('asset_accounts')}
             />
 
             {/* --- INDIRECT EXPENSES REGISTER (Fixed) --- */}
@@ -15196,6 +15305,7 @@ export default function App() {
                 currencySymbol={currencySymbol}
                 hideF1Detl={true}
                 hideDateTabs={true}
+                registerEditConfig={getRegisterEditConfig('expenses', 'expense_groups')}
             />
 
             <ExpensePnlReportModal
@@ -15243,6 +15353,7 @@ export default function App() {
                 currencySymbol={currencySymbol}
                 hideF1Detl={true}
                 hideDateTabs={true}
+                registerEditConfig={getRegisterEditConfig('direct_expenses', 'expense_groups')}
             />
 
             {/* --- INDIRECT INCOMES REGISTER --- */}
@@ -15269,6 +15380,7 @@ export default function App() {
                 currencySymbol={currencySymbol}
                 hideF1Detl={true}
                 hideDateTabs={true}
+                registerEditConfig={getRegisterEditConfig('income_accounts')}
             />
 
             <FinancialReportsModal
@@ -37108,7 +37220,7 @@ const StockInventoryModal = ({ isOpen, onClose, onBack, zIndex, user, dataOwnerI
 
 // --- UPDATED SIMPLE LIST MODAL (With PDF & Excel) ---
 // --- UPDATED SIMPLE LIST MODAL (Compact & Clean Summary) ---
-const SimpleListModal = ({ isOpen, onClose, onBack, title, data, onItemClick, summary, dateRange, onDateChange, showDateFilter = true, currencySymbol, registerType = 'default', ledgerSource, ledgerGroups = false, user, dataOwnerId, defaultFilter = 'all', invoices, parties, products, onAddToFavorites, modalId, hideF1Detl = false, hideDateTabs = false }) => {
+const SimpleListModal = ({ isOpen, onClose, onBack, title, data, onItemClick, summary, dateRange, onDateChange, showDateFilter = true, currencySymbol, registerType = 'default', ledgerSource, ledgerGroups = false, user, dataOwnerId, defaultFilter = 'all', invoices, parties, products, onAddToFavorites, modalId, hideF1Detl = false, hideDateTabs = false, registerEditConfig = null }) => {
     const [filter, setFilter] = useState(defaultFilter);
     const [showZero, setShowZero] = useState(false);
     // false = summarised (only group headers), true = detailed (every group expanded).
@@ -37137,6 +37249,102 @@ const SimpleListModal = ({ isOpen, onClose, onBack, title, data, onItemClick, su
     const dateMenuBtnRef = useRef(null);
     const dateMenuRef = useRef(null);
     const [dateMenuPos, setDateMenuPos] = useState({ top: 0, left: 0, width: 208 });
+
+    // Long-press edit state for ledgers and groups
+    const [editTarget, setEditTarget] = useState(null); // { kind: 'ledger' | 'group', id?, oldName, oldGroup?, itemCount? }
+    const [editNameValue, setEditNameValue] = useState('');
+    const [editGroupValue, setEditGroupValue] = useState('Primary');
+    const [editSaving, setEditSaving] = useState(false);
+    const [editError, setEditError] = useState('');
+    const longPressTimerRef = useRef(null);
+    const longPressTriggeredRef = useRef(false);
+    const longPressStartPosRef = useRef(null);
+
+    const cancelLongPress = useCallback(() => {
+        if (longPressTimerRef.current) {
+            clearTimeout(longPressTimerRef.current);
+            longPressTimerRef.current = null;
+        }
+        longPressStartPosRef.current = null;
+    }, []);
+
+    useEffect(() => () => cancelLongPress(), [cancelLongPress]);
+
+    const openRegisterEdit = useCallback((target) => {
+        if (!registerEditConfig) return;
+        setEditError('');
+        setEditSaving(false);
+        setEditNameValue(target.oldName || '');
+        setEditGroupValue(target.oldGroup || 'Primary');
+        setEditTarget(target);
+    }, [registerEditConfig]);
+
+    const startLongPress = useCallback((e, target) => {
+        if (!registerEditConfig) return;
+        if (e.button !== undefined && e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest('button')) return;
+        cancelLongPress();
+        longPressTriggeredRef.current = false;
+        const point = e.touches && e.touches[0] ? e.touches[0] : e;
+        longPressStartPosRef.current = { x: point.clientX || 0, y: point.clientY || 0 };
+        longPressTimerRef.current = setTimeout(() => {
+            longPressTimerRef.current = null;
+            longPressTriggeredRef.current = true;
+            openRegisterEdit(target);
+        }, 500);
+    }, [registerEditConfig, cancelLongPress, openRegisterEdit]);
+
+    const handleLongPressMove = useCallback((e) => {
+        if (!longPressStartPosRef.current || !longPressTimerRef.current) return;
+        const point = e.touches && e.touches[0] ? e.touches[0] : e;
+        const dx = Math.abs((point.clientX || 0) - longPressStartPosRef.current.x);
+        const dy = Math.abs((point.clientY || 0) - longPressStartPosRef.current.y);
+        if (dx > 8 || dy > 8) cancelLongPress();
+    }, [cancelLongPress]);
+
+    const handleSaveRegisterEdit = async (e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        if (!editTarget || !registerEditConfig || editSaving) return;
+        const trimmedName = String(editNameValue || '').trim();
+        if (!trimmedName) {
+            setEditError('Name cannot be empty.');
+            return;
+        }
+        setEditSaving(true);
+        setEditError('');
+        try {
+            let saved = false;
+            if (editTarget.kind === 'group') {
+                saved = await registerEditConfig.onSaveGroup({
+                    oldName: editTarget.oldName,
+                    newName: trimmedName
+                });
+                if (saved && expandedGroups.has(editTarget.oldName)) {
+                    setExpandedGroups(prev => {
+                        const next = new Set(prev);
+                        next.delete(editTarget.oldName);
+                        next.add(trimmedName);
+                        return next;
+                    });
+                }
+            } else {
+                saved = await registerEditConfig.onSaveLedger({
+                    id: editTarget.id,
+                    oldName: editTarget.oldName,
+                    newName: trimmedName,
+                    oldGroup: editTarget.oldGroup,
+                    newGroup: editGroupValue
+                });
+            }
+            if (saved !== false) {
+                setEditTarget(null);
+            }
+        } catch (err) {
+            setEditError(err?.message || 'Failed to save changes.');
+        } finally {
+            setEditSaving(false);
+        }
+    };
 
     const toggleGroup = (groupName) => {
         setExpandedGroups(prev => {
@@ -37488,7 +37696,7 @@ const SimpleListModal = ({ isOpen, onClose, onBack, title, data, onItemClick, su
         loadFromLedger();
         return () => { active = false; };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isOpen, user?.uid, ledgerSource?.type, ledgerSource?.entities?.length, dateRange?.to]);
+    }, [isOpen, user?.uid, ledgerSource?.type, ledgerSource?.entities, dateRange?.to]);
 
 
 
@@ -38839,13 +39047,29 @@ const SimpleListModal = ({ isOpen, onClose, onBack, title, data, onItemClick, su
                                 if (row._rowType === 'group') {
                                     const isExpanded = expandedGroups.has(row.name);
                                     const isGrpFocused = focusedRowIdx === rowIdx;
+                                    const canEditGroup = !!registerEditConfig?.groupCollection;
                                     return (
                                         <tr
                                             ref={isGrpFocused ? focusedRowRef : null}
                                             key={`GRP_${row.name}`}
-                                            className={`border-b border-t border-slate-200 cursor-pointer transition-all group shadow-sm ${isGrpFocused ? 'bg-blue-200/60 outline outline-2 outline-blue-400' : 'bg-slate-100/80 hover:bg-blue-50'}`}
-                                            onClick={() => { setFocusedRowIdx(rowIdx); toggleGroup(row.name); }}
-                                            title={isExpanded ? "Click to Collapse Group" : "Click to Expand Group"}
+                                            className={`border-b border-t border-slate-200 cursor-pointer transition-all group shadow-sm select-none ${isGrpFocused ? 'bg-blue-200/60 outline outline-2 outline-blue-400' : 'bg-slate-100/80 hover:bg-blue-50'}`}
+                                            onMouseDown={canEditGroup ? (e) => startLongPress(e, { kind: 'group', oldName: row.name, itemCount: row.items.length }) : undefined}
+                                            onMouseUp={cancelLongPress}
+                                            onMouseLeave={cancelLongPress}
+                                            onMouseMove={canEditGroup ? handleLongPressMove : undefined}
+                                            onTouchStart={canEditGroup ? (e) => startLongPress(e, { kind: 'group', oldName: row.name, itemCount: row.items.length }) : undefined}
+                                            onTouchMove={canEditGroup ? handleLongPressMove : undefined}
+                                            onTouchEnd={cancelLongPress}
+                                            onTouchCancel={cancelLongPress}
+                                            onContextMenu={canEditGroup ? (e) => e.preventDefault() : undefined}
+                                            onClick={() => {
+                                                if (longPressTriggeredRef.current) { longPressTriggeredRef.current = false; return; }
+                                                setFocusedRowIdx(rowIdx);
+                                                toggleGroup(row.name);
+                                            }}
+                                            title={canEditGroup
+                                                ? (isExpanded ? "Click to Collapse Group • Hold to Edit Group Name" : "Click to Expand Group • Hold to Edit Group Name")
+                                                : (isExpanded ? "Click to Collapse Group" : "Click to Expand Group")}
                                         >
                                             <td className="p-3 font-black text-slate-700 uppercase text-[10px] tracking-widest flex items-center gap-3">
                                                 <div className={`p-1 rounded bg-white shadow-sm transition-transform ${isExpanded ? 'rotate-90' : ''}`}>
@@ -38891,16 +39115,28 @@ const SimpleListModal = ({ isOpen, onClose, onBack, title, data, onItemClick, su
                                     );
                                 }
                                 const isFocused = focusedRowIdx === rowIdx;
+                                const canEditLedger = !!registerEditConfig && !row.isSummary && !!row.id;
                                 return (
                                     <tr
                                         ref={isFocused ? focusedRowRef : null}
                                         key={row.id}
+                                        onMouseDown={canEditLedger ? (e) => startLongPress(e, { kind: 'ledger', id: row.id, oldName: row.label, oldGroup: row.group || 'Primary' }) : undefined}
+                                        onMouseUp={cancelLongPress}
+                                        onMouseLeave={cancelLongPress}
+                                        onMouseMove={canEditLedger ? handleLongPressMove : undefined}
+                                        onTouchStart={canEditLedger ? (e) => startLongPress(e, { kind: 'ledger', id: row.id, oldName: row.label, oldGroup: row.group || 'Primary' }) : undefined}
+                                        onTouchMove={canEditLedger ? handleLongPressMove : undefined}
+                                        onTouchEnd={cancelLongPress}
+                                        onTouchCancel={cancelLongPress}
+                                        onContextMenu={canEditLedger ? (e) => e.preventDefault() : undefined}
                                         onClick={() => {
+                                            if (longPressTriggeredRef.current) { longPressTriggeredRef.current = false; return; }
                                             setFocusedRowIdx(rowIdx);
                                             if (row.isSummary) handleSummaryClick(row);
                                             else if (onItemClick) onItemClick(row);
                                         }}
-                                        className={`cursor-pointer transition-colors ${isFocused ? 'bg-blue-200/60 outline outline-2 outline-blue-400' : (row._groupName ? 'hover:bg-blue-50 bg-white' : 'hover:bg-blue-50')} ${row.isSummary ? 'bg-indigo-50/30 font-bold' : ''}`}
+                                        title={canEditLedger ? "Click to Open • Hold to Edit Name / Group" : undefined}
+                                        className={`cursor-pointer transition-colors select-none ${isFocused ? 'bg-blue-200/60 outline outline-2 outline-blue-400' : (row._groupName ? 'hover:bg-blue-50 bg-white' : 'hover:bg-blue-50')} ${row.isSummary ? 'bg-indigo-50/30 font-bold' : ''}`}
                                     >
                                         <td className={`p-3 font-medium ${row._groupName ? 'pl-8 text-slate-600 text-xs' : 'text-slate-700'}`}>{row.label}</td>
                                         <td className={`p-3 text-right font-bold font-mono text-xs ${(row.rawValue || 0) < 0 ? 'text-red-600' : 'text-blue-800'}`}>{row.value}</td>
@@ -39000,6 +39236,106 @@ const SimpleListModal = ({ isOpen, onClose, onBack, title, data, onItemClick, su
                     onSubmit={(f, t) => { if (onDateChange) onDateChange({ from: f, to: t }); setIsPeriodOpen(false); }}
                     baseDate={dateRange?.to}
                 />,
+                document.body
+            )}
+            {editTarget && createPortal(
+                <div
+                    className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+                    onClick={() => { if (!editSaving) setEditTarget(null); }}
+                >
+                    <form
+                        onSubmit={handleSaveRegisterEdit}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => { if (e.key === 'Escape' && !editSaving) { e.stopPropagation(); setEditTarget(null); } }}
+                        className="w-full max-w-md bg-white rounded-xl shadow-2xl border border-slate-200 overflow-hidden"
+                    >
+                        <div className="px-5 py-3.5 bg-slate-800 text-white flex items-center justify-between">
+                            <div>
+                                <div className="text-xs font-black uppercase tracking-wider">
+                                    {editTarget.kind === 'group' ? 'Edit Group Name' : 'Edit Ledger'}
+                                </div>
+                                <div className="text-[11px] text-slate-300 truncate max-w-[300px]">
+                                    {editTarget.oldName}
+                                    {editTarget.kind === 'group' && editTarget.itemCount !== undefined ? ` (${editTarget.itemCount} ledgers)` : ''}
+                                </div>
+                            </div>
+                            <button
+                                type="button"
+                                disabled={editSaving}
+                                onClick={() => setEditTarget(null)}
+                                className="p-1 rounded-md hover:bg-white/10 text-slate-300 hover:text-white transition-colors"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+
+                        <div className="p-5 space-y-4">
+                            <div>
+                                <label className="block text-[11px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
+                                    {editTarget.kind === 'group' ? 'Group Name' : 'Ledger Name'}
+                                </label>
+                                <input
+                                    autoFocus
+                                    type="text"
+                                    value={editNameValue}
+                                    onChange={(e) => setEditNameValue(e.target.value)}
+                                    disabled={editSaving}
+                                    className="w-full px-3 py-2 text-sm font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                                    placeholder={editTarget.kind === 'group' ? 'Enter group name' : 'Enter ledger name'}
+                                />
+                            </div>
+
+                            {editTarget.kind === 'ledger' && registerEditConfig?.groupCollection && (
+                                <div>
+                                    <label className="block text-[11px] font-black uppercase tracking-wider text-slate-600 mb-1.5">
+                                        Under Group
+                                    </label>
+                                    <select
+                                        value={editGroupValue}
+                                        onChange={(e) => setEditGroupValue(e.target.value)}
+                                        disabled={editSaving}
+                                        className="w-full px-3 py-2 text-sm font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                                    >
+                                        <option value="Primary">Primary (Other Accounts)</option>
+                                        {(() => {
+                                            const opts = [...(registerEditConfig.groupOptions || [])];
+                                            if (editTarget.oldGroup && editTarget.oldGroup !== 'Primary' && !opts.some(g => g.toLowerCase() === editTarget.oldGroup.toLowerCase())) {
+                                                opts.push(editTarget.oldGroup);
+                                            }
+                                            return opts.map(g => (
+                                                <option key={g} value={g}>{g}</option>
+                                            ));
+                                        })()}
+                                    </select>
+                                </div>
+                            )}
+
+                            {editError && (
+                                <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                                    {editError}
+                                </div>
+                            )}
+                        </div>
+
+                        <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+                            <button
+                                type="button"
+                                disabled={editSaving}
+                                onClick={() => setEditTarget(null)}
+                                className="px-4 py-1.5 rounded-lg text-xs font-bold text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 transition-colors"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={editSaving}
+                                className="px-4 py-1.5 rounded-lg text-xs font-black text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 transition-colors shadow-sm"
+                            >
+                                {editSaving ? 'Saving...' : 'Save Changes'}
+                            </button>
+                        </div>
+                    </form>
+                </div>,
                 document.body
             )}
         </Modal>
